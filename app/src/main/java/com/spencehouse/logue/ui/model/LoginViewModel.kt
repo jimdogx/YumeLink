@@ -40,7 +40,10 @@ class LoginViewModel @Inject constructor(
     }
 
     fun login() {
-        if (uiState.username.isBlank() || uiState.password.isBlank()) {
+        if (uiState.isLoading) return
+
+        val trimmedUsername = uiState.username.trim()
+        if (trimmedUsername.isBlank() || uiState.password.isBlank()) {
             uiState = uiState.copy(
                 error = AppError(
                     title = "Missing Credentials",
@@ -52,8 +55,12 @@ class LoginViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            uiState = uiState.copy(isLoading = true, error = null)
-            val result = authService.login(uiState.username, uiState.password)
+            uiState = uiState.copy(username = trimmedUsername, isLoading = true, error = null)
+            val result = authService.login(
+                username = trimmedUsername,
+                password = uiState.password,
+                isInteractive = true,
+            )
             result.onSuccess {
                 uiState = uiState.copy(isLoading = false, loginSuccess = true, error = null)
             }.onFailure {
@@ -62,7 +69,7 @@ class LoginViewModel @Inject constructor(
                     error = ServerErrorParser.fromThrowable(
                         throwable = it,
                         actionTitle = "Sign In Failed",
-                        fallbackMessage = "Unable to sign in to HondaLink. Please check your credentials and try again.",
+                        fallbackMessage = "HondaLink could not complete sign-in. Your account may be temporarily locked or your credentials could not be verified.",
                     ),
                 )
             }

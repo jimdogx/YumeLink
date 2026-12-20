@@ -165,12 +165,16 @@ class ScheduledChargeManager @Inject constructor(
         val vehicleName = vehicle.aliasName?.takeIf { it.isNotEmpty() } ?: vehicle.modelCode.ifEmpty { "Clarity PHEV" }
         Log.i(TAG, "Executing scheduled $action charge event for $vehicleName ($vin)")
 
-        if (authService.getSelectedVehicle(vin) == null) {
+        val loginFailure: Throwable? = if (authService.getSelectedVehicle(vin) == null) {
             Log.d(TAG, "Selected vehicle metadata not in memory, performing silent login")
-            authService.login()
+            authService.login(isInteractive = false).exceptionOrNull()
+        } else {
+            null
         }
 
-        val result = if (action == ChargeAction.START) {
+        val result = if (loginFailure != null) {
+            Result.failure(loginFailure)
+        } else if (action == ChargeAction.START) {
             vehicleService.startCharging(vehicle)
         } else {
             vehicleService.stopCharging(vehicle)

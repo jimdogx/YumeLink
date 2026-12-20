@@ -111,6 +111,11 @@ class DashboardViewModel @Inject constructor(
             delay(1000.milliseconds)
             if (!isInForeground) return@launch
 
+            if (authService.isSilentAuthPaused()) {
+                Log.w(tag, "Skipping automatic foreground auth/refresh because silent sign-in is paused")
+                return@launch
+            }
+
             if (authService.vehicles.isEmpty()) {
                 initializeDashboard()
             } else if (uiState.isEv) {
@@ -192,8 +197,9 @@ class DashboardViewModel @Inject constructor(
             if (loginError != null) {
                 if (isInForeground) {
                     updateStatus("Connection error")
-                    showBannerError(loginError!!) { initializeDashboard() }
-                    showDialogError(loginError!!) { initializeDashboard() }
+                    val retryAction: (() -> Unit)? = if (loginError!!.isRetryable) ({ initializeDashboard() }) else null
+                    showBannerError(loginError!!, onRetry = retryAction)
+                    showDialogError(loginError!!, onRetry = retryAction)
                 }
                 return@launch
             }
@@ -1022,6 +1028,11 @@ class DashboardViewModel @Inject constructor(
 
         if (isUserInitiated && isRefreshing) {
             Log.d(tag, "Refresh already in progress; ignoring duplicate user-initiated refresh")
+            return viewModelScope.launch {}
+        }
+
+        if (!isUserInitiated && authService.isSilentAuthPaused()) {
+            Log.w(tag, "Skipping background auto-refresh because silent sign-in is paused")
             return viewModelScope.launch {}
         }
 

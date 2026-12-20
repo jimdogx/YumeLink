@@ -157,7 +157,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
         return Result.success(
             mapOf(
                 "X-App-Id" to "com.honda.hondalink.connect",
-                "X-App-Version" to "5.4.4",
+                "X-App-Version" to "5.5.6",
                 "X-Device-Id" to CLARITY_DEVICE_ID,
                 "X-Vin-Auth-Date" to authDate,
                 "X-Vin" to vehicle.vin,

@@ -18,4 +18,10 @@ interface IdentityApi {
     suspend fun generateToken(
         @FieldMap data: Map<String, String>,
     ): Response<TokenResponse>
+
+    @FormUrlEncoded
+    @POST("hidas/rs/token/reissue")
+    suspend fun reissueToken(
+        @FieldMap data: Map<String, String>,
+    ): Response<TokenReissueResponse>
 }

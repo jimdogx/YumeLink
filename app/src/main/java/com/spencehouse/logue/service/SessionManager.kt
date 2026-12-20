@@ -1,6 +1,7 @@
 package com.spencehouse.logue.service
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -10,17 +11,26 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class SessionManager @Inject constructor(@ApplicationContext context: Context) {
-    private val masterKey = MasterKey.Builder(context)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
-    private val sharedPreferences = EncryptedSharedPreferences.create(
-        context,
-        "logue_secure_prefs",
-        masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
+class SessionManager internal constructor(
+    private val sharedPreferences: SharedPreferences,
+) {
+    @Inject
+    constructor(@ApplicationContext context: Context) : this(createEncryptedSharedPreferences(context))
+
+    companion object {
+        private fun createEncryptedSharedPreferences(context: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                context,
+                "logue_secure_prefs",
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }
+    }
 
     var username: String?
         get() = sharedPreferences.getString("honda_username", null)
@@ -54,6 +64,14 @@ class SessionManager @Inject constructor(@ApplicationContext context: Context) {
         get() = sharedPreferences.getString("access_token", null)
         set(value) = sharedPreferences.edit { putString("access_token", value) }
 
+    var refreshToken: String?
+        get() = sharedPreferences.getString("refresh_token", null)
+        set(value) = sharedPreferences.edit { putString("refresh_token", value) }
+
+    var accessTokenExpiresAtMs: Long
+        get() = sharedPreferences.getLong("access_token_expires_at_ms", 0L)
+        set(value) = sharedPreferences.edit { putLong("access_token_expires_at_ms", value) }
+
     var hidasIdent: String?
         get() = sharedPreferences.getString("hidas_ident", null)
         set(value) = sharedPreferences.edit { putString("hidas_ident", value) }
@@ -65,6 +83,15 @@ class SessionManager @Inject constructor(@ApplicationContext context: Context) {
     var authPlatform: String?
         get() = sharedPreferences.getString("auth_platform", null)
         set(value) = sharedPreferences.edit { putString("auth_platform", value) }
+
+    /**
+     * When true, automatic/background HIDAS password authentication is paused
+     * after a credential or lockout failure so the app cannot repeatedly hit
+     * Honda's identity server and trigger or extend an account lockout.
+     */
+    var isSilentAuthPaused: Boolean
+        get() = sharedPreferences.getBoolean("silent_auth_paused", false)
+        set(value) = sharedPreferences.edit { putBoolean("silent_auth_paused", value) }
 
     var selectedModelYear: String?
         get() = sharedPreferences.getString("selected_model_year", null)

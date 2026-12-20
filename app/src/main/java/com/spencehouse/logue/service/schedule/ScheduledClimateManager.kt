@@ -167,9 +167,11 @@ class ScheduledClimateManager @Inject constructor(
         val vehicleName = vehicle.aliasName?.takeIf { it.isNotEmpty() } ?: vehicle.modelCode.ifEmpty { "Clarity PHEV" }
         Log.i(TAG, "Executing scheduled climate start event for $vehicleName ($vin)")
 
-        if (authService.getSelectedVehicle(vin) == null) {
+        val loginFailure: Throwable? = if (authService.getSelectedVehicle(vin) == null) {
             Log.d(TAG, "Selected vehicle metadata not in memory, performing silent login")
-            authService.login()
+            authService.login(isInteractive = false).exceptionOrNull()
+        } else {
+            null
         }
 
         val schedule = getSchedule(vin)
@@ -180,7 +182,11 @@ class ScheduledClimateManager @Inject constructor(
         }
         val pin = sessionManager.pin.orEmpty()
 
-        val result = vehicleService.startClimate(vehicle, pin, temperature)
+        val result = if (loginFailure != null) {
+            Result.failure(loginFailure)
+        } else {
+            vehicleService.startClimate(vehicle, pin, temperature)
+        }
 
         result.onSuccess {
             Log.i(TAG, "Scheduled climate start successfully executed for $vin: $it")

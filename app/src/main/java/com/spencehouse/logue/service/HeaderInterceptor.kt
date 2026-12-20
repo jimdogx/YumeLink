@@ -15,7 +15,11 @@ class HeaderInterceptor : Interceptor {
             // Default Accept header for HIDAS
             requestBuilder.header("Accept", "application/json")
             
-            if (path.endsWith("register") || path.endsWith("generate")) {
+            if (path.endsWith("register") ||
+                path.endsWith("generate") ||
+                path.endsWith("reissue") ||
+                path.endsWith("revoke")
+            ) {
                 // These endpoints require form-urlencoded
                 requestBuilder.header("Content-Type", "application/x-www-form-urlencoded")
             }

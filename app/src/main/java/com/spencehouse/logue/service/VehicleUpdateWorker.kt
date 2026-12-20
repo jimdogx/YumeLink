@@ -39,10 +39,27 @@ class VehicleUpdateWorker @AssistedInject constructor(
             return Result.success()
         }
 
+        if (authService.isSilentAuthPaused()) {
+            Log.w(tag, "Automatic sign-in is paused after an auth failure; skipping background update to avoid account lockout")
+            return Result.success()
+        }
+
         try {
             if (authService.getSelectedVehicle(vin) == null) {
                 Log.d(tag, "Vehicle metadata not loaded yet for $vin, performing silent login first")
-                authService.login()
+                val loginResult = authService.login(isInteractive = false)
+                if (loginResult.isFailure) {
+                    val error = ServerErrorParser.fromThrowable(
+                        throwable = loginResult.exceptionOrNull()!!,
+                        actionTitle = "Background Sign In Failed",
+                    )
+                    Log.w(tag, "Background silent login failed (retryable=${error.isRetryable}, authFailure=${error.isAuthCredentialOrLockoutError})", loginResult.exceptionOrNull())
+                    return if (error.isAuthCredentialOrLockoutError || !error.isRetryable) {
+                        Result.failure()
+                    } else {
+                        Result.retry()
+                    }
+                }
             }
             val result = vehicleService.getDashboardData(vin)
             result.onSuccess { data ->
@@ -87,8 +104,16 @@ class VehicleUpdateWorker @AssistedInject constructor(
                 )
                 
             }.onFailure {
-                Log.e(tag, "Failed to get dashboard data", it)
-                return Result.retry()
+                val error = ServerErrorParser.fromThrowable(
+                    throwable = it,
+                    actionTitle = "Background Refresh Failed",
+                )
+                Log.e(tag, "Failed to get dashboard data (retryable=${error.isRetryable}, authFailure=${error.isAuthCredentialOrLockoutError})", it)
+                return if (error.isAuthCredentialOrLockoutError || !error.isRetryable) {
+                    Result.failure()
+                } else {
+                    Result.retry()
+                }
             }
             
             // Also update climate status
@@ -100,8 +125,16 @@ class VehicleUpdateWorker @AssistedInject constructor(
             
             return Result.success()
         } catch (e: Exception) {
+            val error = ServerErrorParser.fromThrowable(
+                throwable = e,
+                actionTitle = "Background Update Failed",
+            )
             Log.e(tag, "Worker exception", e)
-            return Result.retry()
+            return if (error.isAuthCredentialOrLockoutError || !error.isRetryable) {
+                Result.failure()
+            } else {
+                Result.retry()
+            }
         }
     }
 

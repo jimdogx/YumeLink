@@ -22,6 +22,7 @@ data class AppError(
     val httpStatusCode: Int? = null,
     val isRetryable: Boolean = true,
     val isTransientNetworkError: Boolean = false,
+    val isAuthCredentialOrLockoutError: Boolean = false,
 ) {
     val hasServerInfo: Boolean
         get() = !serverDetails.isNullOrBlank() || !errorCode.isNullOrBlank() || httpStatusCode != null
@@ -164,8 +165,16 @@ object ServerErrorParser {
             actionTitle.contains("login", ignoreCase = true) ||
             actionTitle.contains("auth", ignoreCase = true)
 
+        val isCredentialOrLockoutError = isAuthCredentialOrLockoutCondition(
+            combinedLower = combinedForMatching,
+            errorCode = errorCode,
+            httpCode = httpCode,
+            isAuthAction = isAuthAction,
+        )
+
         val friendlyMessage = matchKnownServerCondition(
             combinedLower = combinedForMatching,
+            errorCode = errorCode,
             statusHeader = statusHeader,
             httpCode = httpCode,
             isAuthAction = isAuthAction,
@@ -173,13 +182,24 @@ object ServerErrorParser {
             ?: fallbackMessage
             ?: "Unable to complete this request. Please try again."
 
+        val isExplicitLockout = (combinedForMatching.contains("account") && combinedForMatching.contains("lock")) ||
+            combinedForMatching.contains("locked out") ||
+            combinedForMatching.contains("too many failed")
+
+        val resolvedTitle = if (isExplicitLockout && isAuthAction) {
+            "Account Temporarily Locked"
+        } else {
+            actionTitle
+        }
+
         return AppError(
-            title = actionTitle,
+            title = resolvedTitle,
             message = friendlyMessage,
             serverDetails = serverMessage,
             errorCode = errorCode,
             httpStatusCode = httpCode?.takeIf { it >= 400 },
-            isRetryable = isRetryable,
+            isRetryable = isRetryable && !isCredentialOrLockoutError,
+            isAuthCredentialOrLockoutError = isCredentialOrLockoutError,
         )
     }
 
@@ -277,21 +297,31 @@ object ServerErrorParser {
         }
 
         // Check known patterns even in plain exception messages
+        val isAuthAction = actionTitle.contains("sign in", ignoreCase = true) ||
+            actionTitle.contains("login", ignoreCase = true) ||
+            actionTitle.contains("auth", ignoreCase = true)
+        val extractedHttpCode = extractHttpCodeFromText(rawMsg)
+        val isCredentialOrLockoutError = isAuthCredentialOrLockoutCondition(
+            combinedLower = rawMsg.lowercase(),
+            errorCode = null,
+            httpCode = extractedHttpCode,
+            isAuthAction = isAuthAction,
+        )
         val knownMatch = matchKnownServerCondition(
             combinedLower = rawMsg.lowercase(),
+            errorCode = null,
             statusHeader = null,
-            httpCode = extractHttpCodeFromText(rawMsg),
-            isAuthAction = actionTitle.contains("sign in", ignoreCase = true) ||
-                actionTitle.contains("login", ignoreCase = true) ||
-                actionTitle.contains("auth", ignoreCase = true),
+            httpCode = extractedHttpCode,
+            isAuthAction = isAuthAction,
         )
         if (knownMatch != null) {
             return AppError(
                 title = actionTitle,
                 message = knownMatch,
                 serverDetails = cleanNonTrivialMessage(rawMsg),
-                httpStatusCode = extractHttpCodeFromText(rawMsg),
-                isRetryable = isRetryable,
+                httpStatusCode = extractedHttpCode,
+                isRetryable = isRetryable && !isCredentialOrLockoutError,
+                isAuthCredentialOrLockoutError = isCredentialOrLockoutError,
             )
         }
 
@@ -421,17 +451,56 @@ object ServerErrorParser {
             sample.contains("<body")
     }
 
+    private fun isAuthCredentialOrLockoutCondition(
+        combinedLower: String,
+        errorCode: String?,
+        httpCode: Int?,
+        isAuthAction: Boolean,
+    ): Boolean {
+        val normalizedCode = errorCode?.trim()?.uppercase().orEmpty()
+        if (normalizedCode == "HIDAS20009" || combinedLower.contains("hidas20009")) return true
+        if (combinedLower.contains("account") && combinedLower.contains("lock")) return true
+        if (combinedLower.contains("locked out") || combinedLower.contains("too many failed")) return true
+        if (combinedLower.contains("invalid_grant") ||
+            combinedLower.contains("invalid credentials") ||
+            combinedLower.contains("invalid username") ||
+            combinedLower.contains("invalid password") ||
+            combinedLower.contains("bad credentials") ||
+            combinedLower.contains("incorrect password") ||
+            combinedLower.contains("authentication failed")
+        ) {
+            return true
+        }
+        if (isAuthAction && (httpCode == 400 || httpCode == 401 || httpCode == 403 || httpCode == 429)) {
+            return true
+        }
+        return false
+    }
+
     private fun matchKnownServerCondition(
         combinedLower: String,
+        errorCode: String?,
         statusHeader: String?,
         httpCode: Int?,
         isAuthAction: Boolean,
     ): String? {
-        if (combinedLower.isEmpty() && statusHeader.isNullOrBlank()) return null
+        if (combinedLower.isEmpty() && statusHeader.isNullOrBlank() && errorCode.isNullOrBlank()) return null
+
+        val normalizedCode = errorCode?.trim()?.uppercase().orEmpty()
 
         return when {
             combinedLower.contains("scope is invalid") ->
                 "Honda's servers indicated this vehicle does not have an active EV / OnStar connected services plan."
+
+            (combinedLower.contains("account") && combinedLower.contains("lock")) ||
+                combinedLower.contains("locked out") ||
+                combinedLower.contains("too many failed") ->
+                "Your HondaLink account appears to be temporarily locked. Please wait before trying again (lockouts typically last about 20 minutes) or reset your password on HondaLink."
+
+            normalizedCode == "HIDAS20009" ||
+                combinedLower.contains("hidas20009") ||
+                (httpCode == 400 && combinedLower.contains("authentication failed")) ->
+                "HondaLink could not complete sign-in. Your account may be temporarily locked (lockouts typically last about 20 minutes after repeated attempts), or your email and password may not match. Please wait before trying again or verify your account on HondaLink."
 
             combinedLower.contains("invalid_grant") ||
                 combinedLower.contains("invalid credentials") ||
@@ -440,10 +509,7 @@ object ServerErrorParser {
                 combinedLower.contains("bad credentials") ||
                 combinedLower.contains("incorrect password") ||
                 combinedLower.contains("authentication failed") ->
-                "Your HondaLink email or password was not accepted. Please check your credentials and try again."
-
-            combinedLower.contains("account") && combinedLower.contains("lock") ->
-                "Your HondaLink account is temporarily locked. Please wait a few minutes or reset your password on HondaLink."
+                "Your HondaLink email or password was not accepted. Please verify your credentials carefully—repeated failed attempts can temporarily lock your HondaLink account."
 
             combinedLower.contains("pin") && (
                 combinedLower.contains("invalid") ||
@@ -476,23 +542,27 @@ object ServerErrorParser {
                 "Your HondaLink session has expired. Please try again, or sign out and sign back in."
 
             isAuthAction && httpCode == 400 ->
-                "Your HondaLink email or password could not be verified. Please double-check your credentials and try again."
+                "HondaLink could not complete sign-in. Your account may be temporarily locked (typically about 20 minutes after repeated attempts), or your email and password could not be verified. Please wait before trying again."
 
             else -> null
         }
     }
 
     private fun messageForHttpStatus(httpCode: Int?, isAuthAction: Boolean): String? = when (httpCode) {
-        400 -> "Honda's servers rejected this request. Please check your settings and try again."
+        400 -> if (isAuthAction) {
+            "HondaLink could not complete sign-in. Your account may be temporarily locked, or your email and password could not be verified. Please wait before trying again."
+        } else {
+            "Honda's servers rejected this request. Please check your settings and try again."
+        }
         401 -> if (isAuthAction) {
-            "Your HondaLink email or password was not accepted. Please check your credentials and try again."
+            "Your HondaLink email or password was not accepted. Please double-check your credentials before trying again."
         } else {
             "Your HondaLink session is no longer valid. Please try again, or sign out and sign back in."
         }
         403 -> "Access was denied by Honda's servers. Please confirm your HondaLink subscription and permissions are active."
         404 -> "The requested service could not be found on Honda's servers. This feature may not be supported for your vehicle."
         408, 504 -> "Honda's servers took too long to respond. Your vehicle may have weak cellular reception. Please try again."
-        429 -> "Too many requests were sent to Honda's servers. Please wait a minute and try again."
+        429 -> "Too many requests were sent to Honda's servers. Please wait before trying again."
         in 500..599 -> "Honda's servers are currently experiencing an issue. Please try again in a few moments."
         else -> null
     }

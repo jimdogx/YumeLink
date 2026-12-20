@@ -232,4 +232,52 @@ class ServerErrorParserTest {
         assertEquals("E-99", error.errorCode)
         assertEquals(400, error.httpStatusCode)
     }
+
+    @Test
+    fun parsesHidas20009Http400WithLockoutGuidanceAndNoUnauthorizedWording() {
+        val rawBody = """
+            {
+               "error_code": "HIDAS20009",
+               "error_description": "User authentication failed. An error occurred while authenticating user..",
+               "request_status": "failed"
+            }
+        """.trimIndent()
+
+        val error = ServerErrorParser.fromHttpError(
+            actionTitle = "Sign In Failed",
+            httpCode = 400,
+            rawBody = rawBody,
+        )
+
+        assertEquals("Sign In Failed", error.title)
+        assertEquals("HIDAS20009", error.errorCode)
+        assertEquals(400, error.httpStatusCode)
+        assertTrue(error.message.contains("temporarily locked", ignoreCase = true))
+        assertFalse(error.message.contains("unauthorized", ignoreCase = true))
+        assertFalse(error.title.contains("unauthorized", ignoreCase = true))
+        assertFalse(error.isRetryable)
+        assertTrue(error.isAuthCredentialOrLockoutError)
+    }
+
+    @Test
+    fun parsesExplicitLockoutHttp400WithAccountLockedTitleAndNotUnauthorized() {
+        val rawBody = """
+            {
+               "error_code": "HIDAS20009",
+               "error_description": "User authentication failed. Account is locked for 20 minutes."
+            }
+        """.trimIndent()
+
+        val error = ServerErrorParser.fromHttpError(
+            actionTitle = "Sign In Failed",
+            httpCode = 400,
+            rawBody = rawBody,
+        )
+
+        assertEquals("Account Temporarily Locked", error.title)
+        assertTrue(error.message.contains("temporarily locked", ignoreCase = true))
+        assertFalse(error.message.contains("unauthorized", ignoreCase = true))
+        assertFalse(error.isRetryable)
+        assertTrue(error.isAuthCredentialOrLockoutError)
+    }
 }

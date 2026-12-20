@@ -1,8 +1,8 @@
 # HondaLink API Commands Reference
 
-Extracted from HondaLink Android APK v5.0.54 via JADX decompilation.
+Verified against HondaLink Android APK **v5.5.6** (`versionCode 487`) via DEX bytecode and Retrofit annotation analysis (originally extracted from v5.0.54).
 
-All remote commands use the generic Retrofit endpoint:
+All generic CIG remote commands use the Retrofit endpoint:
 ```
 POST /REST/NGT/CIG/{eng}/async/{command}
 ```
@@ -55,106 +55,171 @@ Note: The stop command (`sop`) cancels both lights and horn. There is no separat
 
 ### Vehicle Locator
 
-| Action | Path Param (`eng`) | Command | Full Path |
-|---|---|---|---|
-| Locate Vehicle | `vehiclelocaterAsync` | (empty) | `/REST/NGT/CIG/vehiclelocaterAsync/async/` |
-| Locate Vehicle | `cfl` | (empty) | `/REST/NGT/CIG/cfl/async/` |
+| Action | Method | Path Param (`eng`) | Command | Full Path |
+|---|---|---|---|---|
+| Locate Vehicle (Direct) | POST | - | - | `/REST/NGT/vehiclelocaterAsync/1.0` |
+| Locate Vehicle (CIG) | POST | `vehiclelocaterAsync` | (empty) | `/REST/NGT/CIG/vehiclelocaterAsync/async/` |
+| Locate Vehicle (Find My Car) | POST | `cfl` | (empty) | `/REST/NGT/CIG/cfl/async/` |
 
-Note: Two different implementations exist in the app (v6/u.java and v6/C4835a.java). The `cfl` variant is used by "Find My Car" / Agero integration.
+Note: `cfl` is used by "Find My Car" / Agero integration. The app also supports the direct `POST /REST/NGT/{eng}/1.0` pattern (e.g., `vehiclelocaterAsync`).
 
 ### Dashboard
 
-| Action | Path Param (`eng`) | Command | Full Path | MQTT Shadow |
-|---|---|---|---|---|
-| Request Dashboard | `dbd` | (empty) | `/REST/NGT/CIG/dbd/async` | `DASHBOARD_ASYNC` |
-| Latest Dashboard | - | - | `/REST/NGT/CIG/dbd/latest/{device}`| - |
+| Action | Method | Path Param (`eng`) | Command | Full Path | MQTT Shadow |
+|---|---|---|---|---|---|
+| Request Dashboard | POST | `dbd` | (empty) | `/REST/NGT/CIG/dbd/async` | `DASHBOARD_ASYNC` |
+| Latest Dashboard | POST | - | - | `/REST/NGT/CIG/dbd/latest/{device}` | - |
+| Dashboard Results | GET | `dbd` | - | `/REST/NGT/CIG/dbd/results/{cigServiceRequestId}` | - |
 
 ### Dashboard (Geofence)
 
-| Action | Path Param (`eng`) | Command | Full Path |
-|---|---|---|---|
-| Geofence | `gefe` | (async) | `/REST/NGT/CIG/gefe/async` |
-| Geofence Results| - | - | `/REST/NGT/CIG/gefe/results/{device}` |
+| Action | Method | Path Param (`eng`) | Full Path | MQTT Shadow |
+|---|---|---|---|---|
+| Geofence | POST | `gefe` | `/REST/NGT/CIG/gefe/async` | `GEOFENCE_ASYNC` |
+| Geofence Results | GET | - | `/REST/NGT/CIG/gefe/results/{device}` | - |
 
 ### Stolen Vehicle Locator
 
-| Action | Path Param | Full Path |
+| Action | Method | Full Path |
 |---|---|---|
-| Report Stolen | - | `/REST/NGT/SVLReportStolenVehicle/1.0` |
-| Get SVL Status | - | `/REST/NGT/SVLGetStatus/1.0/{device}` |
+| Report Stolen | POST | `/REST/NGT/SVLReportStolenVehicle/1.0` |
+| Get SVL Status | GET | `/REST/NGT/SVLGetStatus/1.0/{device}` |
 
 ### Speed Alert (SPAL)
 
-| Action | Full Path |
-|---|---|
-| Set Alert | `/REST/NGT/CIG/spal/async` |
-| Get Results | `/REST/NGT/CIG/spal/results/{device}` |
+| Action | Method | Full Path | MQTT Shadow |
+|---|---|---|---|
+| Set Alert | POST | `/REST/NGT/CIG/spal/async` | `SPEED_ALERT_ASYNC` |
+| Get Results | GET | `/REST/NGT/CIG/spal/results/{device}` | - |
 
-### WiFi Hotspot
+### WiFi Hotspot & Parked In
 
-| Action | Full Path |
-|---|---|
-| Manage Hotspot | `/REST/NGT/WifiHotspotAsync/1.0` |
+| Action | Method | Full Path |
+|---|---|---|
+| Manage Hotspot (Direct) | POST | `/REST/NGT/WifiHotspotAsync/1.0` |
+| Manage Hotspot (CIG) | POST | `/REST/NGT/CIG/wph/async` |
+| Parked In (Location) | POST | `/REST/NGT/CIG/pi/async` |
 
 ### Cabin Temperature (Idle)
 
 Used internally before starting engine to fetch cabin temperature:
 ```
-Path Param: IdleCabinTemperature
+Path Param: IdleCabinTemperature (/IdleCabinTemperature/async/)
 ```
 
 ---
 
 ## Non-CIG REST APIs (Direct)
 
-### Charge Management
+### Charge Management & Home Location
 
 | Action | Method | Full Path | MQTT Shadow |
 |---|---|---|---|
 | Set Target Charge | POST | `/REST/NGT/TargetChargeLevel/1.0` | `CHARGEMANAGEMENT_TARGETCHARGELEVEL_ASYNC` |
-| Manage Charge | POST | `/REST/NGT/ManageCharge/1.0` | `CHARGEMANAGEMENT_STOPFASTCHARGE_ASYNC` |
-| Charge Async Level | POST | `/REST/CIG/ChargeAsyncLevel/1.0` | - |
-| Charge Schedule | POST | `/REST/CIG/ChargeSchedule/1.0` | - |
-| Charge Start/Stop | POST | `/REST/CIG/ChargeStartStop/1.0/{command}` | - |
+| Manage Charge (Stop / Prep Fast Charge) | POST | `/REST/NGT/ManageCharge/1.0` | `CHARGEMANAGEMENT_STOPFASTCHARGE_ASYNC`, `CHARGEMANAGEMENT_PREPFASTCHARGE_ASYNC`, `CHARGEMANAGEMENT_CANCELPREPFASTCHARGE_ASYNC` |
+| Charge Async Level | POST | `/REST/CIG/ChargeAsyncLevel/1.0` | `CHARGE_LEVEL_ASYNC` |
+| Charge Schedule | POST | `/REST/CIG/ChargeSchedule/1.0` | `CHARGE_SCHEDULE_ASYNC` |
+| Charge Start/Stop | POST | `/REST/CIG/ChargeStartStop/1.0/{command}` | `CHARGE_ASYNC` |
 | Charger Power Level | POST | `/REST/NGT/ChargerPowerLevel/1.0` | `CHARGEMANAGEMENT_SETCHARGEPOWERLEVEL_ASYNC` |
-| Get Charge Power Level| POST | `/REST/NGT/ChargerPowerLevel/1.0` | `CHARGEMANAGEMENT_GETCHARGEPOWERLEVEL_ASYNC` |
+| Get Charge Power Level | POST | `/REST/NGT/ChargerPowerLevel/1.0` | `CHARGEMANAGEMENT_GETCHARGEPOWERLEVEL_ASYNC` |
+| Set Home Location | POST | `/REST/NGT/setHomeLocation/1.0` | `HOMELOCATION_SET_ASYNC` |
+| Remove Home Location | POST | `/REST/NGT/removeHomeLocation/1.0` | `HOMELOCATION_REMOVE_ASYNC` |
+
+### Smart Charge (SCPM) & Public Charging (EVgo / CPO)
+
+| Action | Method | Full Path |
+|---|---|---|
+| Get Smart Charge Locations | GET | `/REST/NGT/SCPM/Locations/{deviceId}` |
+| Add / Update Smart Charge Location | POST / PUT | `/REST/NGT/SCPM/Location`, `/REST/NGT/SCPM/Location/{location_id}` |
+| Enroll / Unenroll Smart Charge | POST / PUT | `/REST/NGT/SCPM/Enroll`, `/REST/NGT/SCPM/Enroll/{location_id}`, `/REST/NGT/SCPM/UnEnroll` |
+| Override Smart Charge Session | POST | `/REST/NGT/SSM/DRI/session/override/{event}` |
+| CPO / EVgo Charge Control | POST | `/REST/NGT/CPOChargeControl/1.0/{event}` |
+| CPO Session History | POST | `/REST/NGT/CPOSessionHistory/1.0` |
+| Rewards History / Details | GET | `/REST/NGT/RAH/rewards/{deviceId}`, `/REST/NGT/RAH/session/history/{device_id}` |
 
 ### Climate (Alternative CIG endpoints)
 
-| Action | Method | Full Path |
-|---|---|---|
-| Climate Setting | POST | `/REST/CIG/ClimateSetting/1.0` |
-| Climate Async | POST | `/REST/CIG/ClimateAsync/1.0/{command}` |
-| Get Climate Result | GET | `/REST/NGT/getClimateResult/1.0/{command}/{requestId}` |
-| Get Climate Status | GET | `/REST/NGT/getClimateStatus/1.0/{vin}` |
+| Action | Method | Full Path | MQTT Shadow |
+|---|---|---|---|
+| Climate Setting | POST | `/REST/CIG/ClimateSetting/1.0` | `CLIMATE_SETTING_ASYNC` |
+| Climate Async | POST | `/REST/CIG/ClimateAsync/1.0/{command}` | `CLIMATE_ASYNC` |
+| Get Climate Result | GET | `/REST/NGT/getClimateResult/1.0/{command}/{cigServiceRequestId}` | - |
+| Get Climate Status | GET | `/REST/NGT/getClimateStatus/1.0/{vin}` | - |
 
 ### Commute Schedule
 
-| Action | Method | Full Path |
-|---|---|---|
-| Set Schedule | POST | `/REST/NGT/setCommuteSchedule/1.0` |
+| Action | Method | Full Path | MQTT Shadow |
+|---|---|---|---|
+| Set Schedule | POST | `/REST/NGT/setCommuteSchedule/1.0` | `COMMUTESCHEDULE_SET_ASYNC` |
 
-### Vehicle Information
+### Garage Door Opener (GDO)
+
+| Action | Method | Full Path | MQTT Shadow |
+|---|---|---|---|
+| List GDO Devices | GET | `/REST/GDO/devices/1.0` | `GDO_DEVICE_STATE_ASYNC` |
+| GDO Enrollment | POST | `/REST/GDO/enrollment/1.0` | `GDO_SUBSCRIPTION_ASYNC` |
+| GDO Remote Command | POST | `/REST/GDO/remoteCommand_async/1.0` | `GDO_DEVICE_STATE_ASYNC` |
+
+### Vehicle Information & Health
 
 | Action | Method | Full Path |
 |---|---|---|
 | Get Vehicles | GET | `/REST/NGT/MyVehicle/1.0` |
+| Get Single Vehicle | GET | `/REST/NGT/MyVehicle/1.0/{VIN}` |
 | Add/Update Vehicle | POST | `/REST/NGT/MyVehicle/1.0` |
+| Remove Vehicle | POST | `/REST/NGT/RemoveVehicle/2.0` |
 | VIN Lookup | GET | `/REST/NGT/VinLookUp/1.0/{VIN}` |
 | Feature List | GET | `/REST/NGT/FeatureList/1.0/{VIN}` |
 | Vehicle Profile | GET | `/REST/NGT/myProfile/1.0/{VIN}` |
 | Activity Log | GET | `/REST/NGT/ActivityLog/1.0/{device}` |
 | Vehicle Messages | GET | `/REST/NGT/VehicleMessage/Details/1.0/{VIN}` |
 | Message Status | POST | `/REST/NGT/VehicleMessage/Status/1.0` |
+| Vehicle Parts Health | POST | `/REST/SPT/VehiclePartsHealth/1.0` |
+| FOTA Campaigns | GET | `/REST/NGT/FOTAvehiclesGetVincampaigns/1.0/{vin}/campaigns` |
+| FOTA Update | POST | `/REST/NGT/vehiclesFotaUpdate/1.0` |
 
-### Authentication & Token
+### Clarity PHEV / GTC Legacy API (`https://www.jp.hondalink.com`)
 
-| Action | Method | Full Path |
-|---|---|---|
-| Register Client | POST | `/hidas/rs/client/register` |
-| Generate Token | POST | `/hidas/rs/token/generate` |
-| CIG Token | POST | `/REST/CIG/services/1.0/token` |
-| Auth Challenge | POST | `/REST/NGT/AuthChallenge/1.0` |
+Used by Honda Clarity PHEV (`TelematicsPlatform = 2ZSPHEV`) for remote commands and vehicle data:
+
+| Action | Method | Full Path | Form Fields |
+|---|---|---|---|
+| Session Cookie Auth | GET | `/api/VinServiceAuth` | (Headers: `X-Service-Key`, `X-App-Id`, `X-App-Version`, `X-Device-Id`) |
+| Register Remote Command | POST | `/api/GW/VinService/RegisterRemoteList` | `requestdata`, `VIN` |
+| Get Latest Vehicle Data | POST | `/api/GW/VinService/GetLatestVehicleData` | `startTime`, `endTime`, `type` |
+| AC Timer Setting Update | POST | `/api/GW/VinService/AconTimerSettingUpdate` | - |
+| Server Notifications | POST | `/api/GW/VinService/GetServerNotification`, `RegisterServerNotification`, `DeleteServerNotification` | - |
+| Message Delivery Settings | GET / POST | `/api/GW/VinService/MessageDeliverySettingRequest`, `MessageDeliverySettingUpdate` | - |
+
+### Authentication & Token (HIDAS: `https://identity.services.honda.com`)
+
+| Action | Method | Full Path | Form Fields |
+|---|---|---|---|
+| Register Client | POST | `/hidas/rs/client/register` | `client_id`, `client_secret` |
+| Generate Token | POST | `/hidas/rs/token/generate` | `username`, `password`, `device_description`, `client_reg_key` |
+| Reissue (Refresh) Token | POST | `/hidas/rs/token/reissue` | `client_reg_key`, `refresh_token` |
+| Revoke Token (Sign Out) | POST | `/hidas/rs/token/revoke` | `client_reg_key`, `access_token` |
+| Short-Lived Token | POST | `/hidas/rs/token/generate/shortlive` | `client_reg_key`, `thirdparty_client_id`, `access_token` |
+| Change Password | POST | `/hidas/rs/user/password/change` | `client_reg_key`, `access_token`, `password`, `new_password` |
+| Update User Profile | POST | `/hidas/rs/user/update` | `firstname`, `lastname`, `email`, `client_reg_key`, `access_token` |
+| CIG Token (MQTT) | POST | `/REST/CIG/services/1.0/token` | JSON body `{"device": "<VIN>"}` |
+| Auth Challenge | POST | `/REST/NGT/AuthChallenge/1.0` | - |
+| SSO Access Token | POST | `/REST/SSO/GetAccessToken/1.0` | - |
+
+**HIDAS Token Response Fields:** `access_token`, `refresh_token`, `expires_in`, `token_type`, `scopes`.
+
+**Known HIDAS Error Codes (seen in v5.5.6 & live responses):**
+- `HIDAS20000` — Invalid/missing parameters (e.g., `client_reg_key`)
+- `HIDAS20009` — User authentication failed (HTTP 400; returned for both bad credentials and temporary account lockouts)
+- `HIDAS20015` — Invalid password change error
+- `HIDAS20020` — Token validation failed
+- `HIDAS20049` — Invalid current password (Canada)
+- `HIDAS20101` — Invalid password change error
+- `HIDAS20102` — Invalid current password
+
+**Client IDs (unchanged in v5.5.6):**
+- HondaLink Android: `HondaLinkAndroidApp0074` (`businessId: HONDALINK CONNECT`, `systemId: com.honda.hondalink.cv_android`)
+- MQTT Broker: `am7ptks1rwalc-ats.iot.us-east-2.amazonaws.com` (Authorizer: `CPSD-IOT-CustAuthorizer-prod`)
 
 ### PIN Management
 
@@ -167,8 +232,10 @@ Path Param: IdleCabinTemperature
 
 | Action | Method | Full Path |
 |---|---|---|
-| Get Results | GET | `/REST/NGT/CIG/{eng}/results/{requestId}` |
-| Get Charge Result | GET | `/REST/NGT/getChargeResult/1.0/{command}/{requestId}` |
+| Get CIG Results | GET | `/REST/NGT/CIG/{eng}/results/{cigServiceRequestId}` |
+| Get Dashboard Results | GET | `/REST/NGT/CIG/dbd/results/{cigServiceRequestId}` |
+| Get Charge Result | GET | `/REST/NGT/getChargeResult/1.0/{command}/{cigServiceRequestId}` |
+| Get Climate Result | GET | `/REST/NGT/getClimateResult/1.0/{command}/{cigServiceRequestId}` |
 
 ### Notifications
 
@@ -192,29 +259,49 @@ $aws/things/thing_{VIN}/shadow/name/{SHADOW_NAME}/{action}
 | Shadow Name | Used For |
 |---|---|
 | `DASHBOARD_ASYNC` | Dashboard data updates |
-| `ENGINE_START_STOP_ASYNC` | Climate start/stop confirmation |
+| `ENGINE_START_STOP_ASYNC` | Climate / engine start & stop confirmation |
 | `CHARGEMANAGEMENT_TARGETCHARGELEVEL_ASYNC` | Charge target confirmation |
 | `CARFINDER_HORN_LIGHT_ASYNC` | Light/horn command confirmation |
 | `CARFINDER_LOCATION_ASYNC` | Vehicle locator results |
 | `CHARGEMANAGEMENT_STOPFASTCHARGE_ASYNC` | Stop fast charge confirmation |
+| `CHARGEMANAGEMENT_PREPFASTCHARGE_ASYNC` | Battery fast-charge preconditioning start |
+| `CHARGEMANAGEMENT_CANCELPREPFASTCHARGE_ASYNC` | Battery fast-charge preconditioning cancel |
 | `CHARGEMANAGEMENT_SETCHARGEPOWERLEVEL_ASYNC` | Set charge power level |
 | `CHARGEMANAGEMENT_GETCHARGEPOWERLEVEL_ASYNC` | Get charge power level |
+| `CHARGEMANAGEMENT_GETPROFILE_ASYNC` | Get charge profile |
 | `CHARGEMANAGEMENT_UPDATEPROFILE_ASYNC` | Update charge profile |
+| `CHARGEMANAGEMENT_PREFERREDCHARGETIMES_ASYNC` | Preferred charge times |
+| `CHARGE_ASYNC` | Charge start/stop confirmation |
+| `CHARGE_LEVEL_ASYNC` | Charge level confirmation |
+| `CHARGE_SCHEDULE_ASYNC` | Charge schedule confirmation |
+| `COMMUTESCHEDULE_GET_ASYNC` | Get commute schedule |
+| `COMMUTESCHEDULE_SET_ASYNC` | Set commute schedule |
+| `HOMELOCATION_SET_ASYNC` | Set home charging location |
+| `HOMELOCATION_REMOVE_ASYNC` | Remove home charging location |
+| `HOMELOCATION_STATUS_ASYNC` | Home charging location status |
 | `CLIMATE_ASYNC` | Climate setting changes |
 | `CLIMATE_SETTING_ASYNC` | Climate setting preferences |
+| `TEMPERATURE_ASYNC` | Idle cabin temperature query |
+| `GEOFENCE_ASYNC` | Geofence updates |
+| `SPEED_ALERT_ASYNC` | Speed alert updates |
+| `POI_ASYNC` | Send destination / POI |
+| `GDO_DEVICE_STATE_ASYNC` | Garage door opener state |
+| `GDO_SUBSCRIPTION_ASYNC` | Garage door opener subscription |
+| `DATA_WIPE_ASYNC` | Remote data wipe |
+| `ENROLLMENT_PROVISIONING_STATUS_ASYNC` | Vehicle enrollment provisioning status |
+| `PPP_INIT_ASYNC` | Provisioning / pairing init |
 
 Actions: `/update`, `/update/documents`, `/get`, `/get/accepted`
 
 ---
 
-## CIG Polling Manager (C4837c)
+## CIG Polling Manager
 
-The core command execution class. Constructor signature:
-```java
-C4837c(CIGPostRequest request, callback, String pathParam, String command, String pin)
+The core command execution path uses:
 ```
-
-The URL is built as: `/REST/NGT/CIG/{pathParam}/async/{command}`
+POST /REST/NGT/CIG/{pathParam}/async/{command}
+GET  /REST/NGT/CIG/{pathParam}/results/{cigServiceRequestId}
+```
 
 Known `pathParam` + `command` combinations:
 
@@ -238,4 +325,4 @@ Known `pathParam` + `command` combinations:
 
 ---
 
-*Generated from HondaLink v5.0.54 APK decompilation on 2026-02-24*
+*Verified and updated from HondaLink v5.5.6 (versionCode 487) APK analysis on 2026-12-19 (originally generated from v5.0.54 on 2026-02-24).*

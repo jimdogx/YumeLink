@@ -22,8 +22,16 @@ data class TokenResponse(
 )
 
 @Serializable
+data class TokenReissueResponse(
+    @SerialName("request_status") val requestStatus: String,
+    @SerialName("token") val token: Token? = null,
+)
+
+@Serializable
 data class Token(
     @SerialName("access_token") val accessToken: String,
+    @SerialName("refresh_token") val refreshToken: String? = null,
+    @SerialName("expires_in") val expiresIn: Long? = null,
 )
 
 @Serializable

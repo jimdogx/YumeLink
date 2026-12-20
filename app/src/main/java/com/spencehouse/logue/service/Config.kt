@@ -23,7 +23,7 @@ object Config {
         "hondaHeaderType.country_code" to "US",
         "hondaHeaderType.language_code" to "en",
         "hondaHeaderType.businessId" to "HONDALINK CONNECT",
-        "User-Agent" to "HondaLink/5.0.51 (Android)",
+        "User-Agent" to "HondaLink/5.5.6 (Android)",
     )
 
     val DASHBOARD_FILTERS = listOf(
