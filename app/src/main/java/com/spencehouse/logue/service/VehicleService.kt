@@ -62,11 +62,11 @@ class VehicleService @Inject constructor(
     suspend fun getCigToken(vehicle: Vehicle): Result<CigTokenResponseBody> =
         handlerFor(vehicle).getCigToken(vehicle)
 
-    suspend fun requestDashboardRefresh(vehicle: Vehicle): Result<DashboardRefreshResult> =
-        handlerFor(vehicle).requestDashboard(vehicle)
+    suspend fun requestDashboardRefresh(vehicle: Vehicle, forceRefresh: Boolean = false): Result<DashboardRefreshResult> =
+        handlerFor(vehicle).requestDashboard(vehicle, forceRefresh = forceRefresh)
 
-    suspend fun requestDashboard(vehicle: Vehicle): Result<String> =
-        handlerFor(vehicle).requestDashboard(vehicle).map { it.requestId }
+    suspend fun requestDashboard(vehicle: Vehicle, forceRefresh: Boolean = false): Result<String> =
+        handlerFor(vehicle).requestDashboard(vehicle, forceRefresh = forceRefresh).map { it.requestId }
 
     suspend fun startClimate(vehicle: Vehicle, pin: String, temperature: Int): Result<String> =
         handlerFor(vehicle).startClimate(vehicle, pin, temperature)

@@ -193,4 +193,12 @@ class SessionManager @Inject constructor(@ApplicationContext context: Context) {
     fun saveWeeklyClimateScheduleJson(vin: String, json: String) {
         sharedPreferences.edit { putString("weekly_climate_schedule_$vin", json) }
     }
+
+    fun getLastForcedRefreshTimestampMs(vin: String): Long {
+        return sharedPreferences.getLong("last_forced_refresh_$vin", 0L)
+    }
+
+    fun setLastForcedRefreshTimestampMs(vin: String, timestampMs: Long) {
+        sharedPreferences.edit { putLong("last_forced_refresh_$vin", timestampMs) }
+    }
 }

@@ -83,3 +83,5 @@ This project is licensed under the MIT License.
 
 ---
 *Disclaimer: This app is an independent open-source project and is not affiliated with, endorsed by, or sponsored by American Honda Motor Co., Inc. Use remote vehicle commands responsibly.*
+
+Buy me a coffee: https://buymeacoffee.com/jimdogx

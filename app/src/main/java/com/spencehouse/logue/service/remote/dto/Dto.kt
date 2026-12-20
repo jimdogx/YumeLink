@@ -60,6 +60,16 @@ data class Vehicle(
         }
 
     /**
+     * True for Honda Clarity PHEV / HondaLink Connect PHEV vehicles.
+     */
+    val isClarityPhev: Boolean
+        get() {
+            if (isUltiumEv) return false
+            val combined = "$modelCode ${aliasName.orEmpty()} ${telematicsPlatform.orEmpty()}".uppercase()
+            return combined.contains("CLARITY") || combined.contains("PHEV")
+        }
+
+    /**
      * True for all supported EV and PHEV models (including Clarity Plug-In Hybrid).
      */
     val isEvOrPhev: Boolean

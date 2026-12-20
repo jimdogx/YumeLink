@@ -305,4 +305,173 @@ class ExampleUnitTest {
         // Celsius -> Celsius (no conversion)
         assertEquals(24, DashboardViewModel.convertTemperature(24, sourceIsCelsius = true, targetIsCelsius = true))
     }
+
+    @Test
+    fun testClarityRefreshCooldownRules() {
+        val now = 1_771_500_000_000L
+        val fiveMin = DashboardViewModel.CLARITY_REFRESH_COOLDOWN_MS
+
+        // Never refreshed before -> allowed even when cached data exists
+        assertTrue(
+            DashboardViewModel.shouldAllowLiveClarityRefresh(
+                hasCachedData = true,
+                lastForcedRefreshMs = 0L,
+                nowMs = now,
+            ),
+        )
+
+        // Within 5-min cooldown with cached data -> blocked (show cached data)
+        val twoMinAgo = now - (2 * 60 * 1000L)
+        assertFalse(
+            DashboardViewModel.shouldAllowLiveClarityRefresh(
+                hasCachedData = true,
+                lastForcedRefreshMs = twoMinAgo,
+                nowMs = now,
+            ),
+        )
+        assertEquals(3 * 60 * 1000L, DashboardViewModel.calculateCooldownRemainingMs(twoMinAgo, nowMs = now))
+
+        // Within 5-min cooldown BUT no cached data at all -> allowed
+        assertTrue(
+            DashboardViewModel.shouldAllowLiveClarityRefresh(
+                hasCachedData = false,
+                lastForcedRefreshMs = now - 10_000L,
+                nowMs = now,
+            ),
+        )
+
+        // Exactly 5 minutes elapsed -> allowed
+        assertTrue(
+            DashboardViewModel.shouldAllowLiveClarityRefresh(
+                hasCachedData = true,
+                lastForcedRefreshMs = now - fiveMin,
+                nowMs = now,
+            ),
+        )
+        assertEquals(0L, DashboardViewModel.calculateCooldownRemainingMs(now - fiveMin, nowMs = now))
+
+        // Clock skewed backwards -> fail-open (0 remaining)
+        assertEquals(0L, DashboardViewModel.calculateCooldownRemainingMs(now + 60_000L, nowMs = now))
+
+        // Formatting
+        assertEquals("4m 30s", DashboardViewModel.formatCooldownRemaining(270))
+        assertEquals("5m", DashboardViewModel.formatCooldownRemaining(300))
+        assertEquals("45s", DashboardViewModel.formatCooldownRemaining(45))
+        assertEquals("0s", DashboardViewModel.formatCooldownRemaining(-5))
+    }
+
+    @Test
+    fun testVehicleTimestampExtractionAndFormatting() {
+        // 1. responseBody.timestamp (ISO-8601 UTC)
+        val cigPayload = JSONObject(
+            """
+            {
+              "status": "success",
+              "responseBody": {
+                "timestamp": "2026-02-19T02:48:52Z",
+                "evStatus": { "soc": "80" }
+              }
+            }
+            """.trimIndent(),
+        )
+        val cigMs = DashboardViewModel.extractVehicleTimestampMillis(cigPayload)
+        assertNotNull(cigMs)
+
+        // 2. Clarity nested vehicleInfo.timeStamp object with valid=true
+        val clarityNestedPayload = JSONObject(
+            """
+            {
+              "status": "success",
+              "responseBody": {
+                "timestamp": "2026-02-19T02:48:52Z",
+                "evStatus": {
+                  "vehicleInfo": {
+                    "timeStamp": { "valid": true, "value": "2026-09-27T09:52:29-06:00" },
+                    "soc": { "valid": true, "value": "100" }
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val nestedMs = DashboardViewModel.extractVehicleTimestampMillis(clarityNestedPayload)
+        assertNotNull(nestedMs)
+        // vehicleInfo timestamp takes precedence over outer responseBody.timestamp
+        assertTrue(nestedMs!! > cigMs!!)
+
+        // 3. Invalid vehicleInfo timestamp falls back to responseBody.timestamp
+        val invalidNestedPayload = JSONObject(
+            """
+            {
+              "status": "success",
+              "responseBody": {
+                "timestamp": "2026-02-19T02:48:52Z",
+                "evStatus": {
+                  "vehicleInfo": {
+                    "timeStamp": { "valid": false, "value": "2026-09-27T09:52:29-06:00" }
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(cigMs, DashboardViewModel.extractVehicleTimestampMillis(invalidNestedPayload))
+
+        // 4. Epoch seconds & millis & compact/space formats & invalid strings
+        assertNotNull(DashboardViewModel.parseTimestampMillis("2026-04-22T13:23:11.969+0000"))
+        assertNotNull(DashboardViewModel.parseTimestampMillis("2026-09-27 09:52:29"))
+        assertNotNull(DashboardViewModel.parseTimestampMillis("20260927095229"))
+        assertEquals(1_771_469_332_000L, DashboardViewModel.parseTimestampMillis("1771469332"))
+        assertEquals(1_771_469_332_000L, DashboardViewModel.parseTimestampMillis("1771469332000"))
+        assertNull(DashboardViewModel.parseTimestampMillis(""))
+        assertNull(DashboardViewModel.parseTimestampMillis("na"))
+        assertNull(DashboardViewModel.parseTimestampMillis("0"))
+
+        // 5. Locale-aware formatting: same day shows time only; earlier day includes date
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val sameDayText = DashboardViewModel.formatVehicleTimestamp(
+            epochMs = cigMs,
+            nowMs = cigMs + 60_000L,
+            locale = java.util.Locale.US,
+            timeZone = utc,
+        )
+        val prevDayText = DashboardViewModel.formatVehicleTimestamp(
+            epochMs = cigMs,
+            nowMs = cigMs + (24 * 60 * 60 * 1000L),
+            locale = java.util.Locale.US,
+            timeZone = utc,
+        )
+        assertFalse("Same-day timestamp should not include date slash: $sameDayText", sameDayText.contains("/"))
+        assertTrue("Previous-day timestamp should include date: $prevDayText", prevDayText.contains("/"))
+    }
+
+    @Test
+    fun testVehiclePlatformDetection() {
+        val clarity = com.spencehouse.logue.service.remote.dto.Vehicle(
+            vin = "JHMZC5F14JC016163",
+            modelYear = "2018",
+            divisionName = "Honda",
+            modelCode = "CLARITY PLUG-IN",
+            telematicsPlatform = "2ZSPHEV",
+        )
+        val prologue = com.spencehouse.logue.service.remote.dto.Vehicle(
+            vin = "3GP00000000000001",
+            modelYear = "2024",
+            divisionName = "Honda",
+            modelCode = "PROLOGUE",
+        )
+        val zdx = com.spencehouse.logue.service.remote.dto.Vehicle(
+            vin = "4W500000000000001",
+            modelYear = "2024",
+            divisionName = "Acura",
+            modelCode = "ZDX",
+        )
+
+        assertTrue(clarity.isClarityPhev)
+        assertFalse(clarity.isUltiumEv)
+        assertTrue(prologue.isUltiumEv)
+        assertFalse(prologue.isClarityPhev)
+        assertTrue(zdx.isUltiumEv)
+        assertFalse(zdx.isClarityPhev)
+    }
 }

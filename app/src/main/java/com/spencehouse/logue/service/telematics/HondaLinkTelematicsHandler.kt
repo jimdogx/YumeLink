@@ -58,8 +58,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
         private const val CLARITY_DEVICE_ID = "b7a5e8f0-1c2d-4e3f-9a8b-7c6d5e4f3a2b"
     }
 
-    private fun isClarityPhev(vehicle: Vehicle): Boolean =
-        vehicle.modelCode.uppercase(Locale.US).contains("CLARITY")
+    private fun isClarityPhev(vehicle: Vehicle): Boolean = vehicle.isClarityPhev
 
     private fun serverFailure(
         actionTitle: String,
@@ -520,7 +519,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
         }
     }
 
-    override suspend fun requestDashboard(vehicle: Vehicle): Result<DashboardRefreshResult> {
+    override suspend fun requestDashboard(vehicle: Vehicle, forceRefresh: Boolean): Result<DashboardRefreshResult> {
         val vin = vehicle.vin
         return try {
             val headers = getHondaLinkHeaders(vehicle).getOrElse {
@@ -529,34 +528,41 @@ class HondaLinkTelematicsHandler @Inject constructor(
             var lastHttpCode: Int? = null
             var lastErrorBody: String? = null
 
-            // Step 1: Fetch latest dashboard state via POST /REST/NGT/CIG/dbd/latest/{vin} with evInfoRequest
-            val latestResp = wscApi.getDashboardLatest(
-                vin = vin,
-                headers = headers,
-                request = DashboardLatestRequest.forClarityPhev(),
-            )
-            if (latestResp.isSuccessful && latestResp.body() != null) {
-                val bodyObj = latestResp.body()!!
-                parseDashboardMetrics(bodyObj)
-                val bodyStr = bodyObj.toString()
-                Log.d(tag, "HondaLink POST dbd/latest response: $bodyStr")
-                if (bodyStr.contains("responseBody")) {
-                    Log.i(tag, "Successfully fetched HondaLink dashboard payload via dbd/latest for VIN: $vin")
-                    return Result.success(
-                        DashboardRefreshResult(
-                            requestId = "LATEST_CACHED",
-                            directPayloadJson = bodyStr,
-                        ),
-                    )
+            val bypassLatestCache = forceRefresh && isClarityPhev(vehicle)
+
+            // Step 1: Unless bypassing cache for a Clarity live refresh, fetch cached state via dbd/latest
+            if (!bypassLatestCache) {
+                val latestResp = wscApi.getDashboardLatest(
+                    vin = vin,
+                    headers = headers,
+                    request = DashboardLatestRequest.forClarityPhev(),
+                )
+                if (latestResp.isSuccessful && latestResp.body() != null) {
+                    val bodyObj = latestResp.body()!!
+                    parseDashboardMetrics(bodyObj)
+                    val bodyStr = bodyObj.toString()
+                    Log.d(tag, "HondaLink POST dbd/latest response: $bodyStr")
+                    if (bodyStr.contains("responseBody")) {
+                        Log.i(tag, "Successfully fetched cached HondaLink dashboard payload via dbd/latest for VIN: $vin")
+                        return Result.success(
+                            DashboardRefreshResult(
+                                requestId = "LATEST_CACHED",
+                                directPayloadJson = bodyStr,
+                                isCached = true,
+                            ),
+                        )
+                    }
+                } else {
+                    val err = latestResp.errorBody()?.string()
+                    Log.w(tag, "HondaLink POST dbd/latest status ${latestResp.code()}: $err")
+                    lastHttpCode = latestResp.code()
+                    lastErrorBody = err
                 }
             } else {
-                val err = latestResp.errorBody()?.string()
-                Log.w(tag, "HondaLink POST dbd/latest status ${latestResp.code()}: $err")
-                lastHttpCode = latestResp.code()
-                lastErrorBody = err
+                Log.i(tag, "Bypassing dbd/latest cache for Clarity live refresh (VIN: $vin)")
             }
 
-            // Step 2: Fallback to triggering async dashboard refresh if dbd/latest did not return a responseBody
+            // Step 2: Trigger live async dashboard refresh via dbd/async
             for (filterSet in Config.HONDALINK_DASHBOARD_FILTER_SETS) {
                 val asyncHeaders = getHondaLinkHeaders(vehicle).getOrElse { headers }
                 Log.d(tag, "Triggering HondaLink Dashboard Async for VIN: $vin with filters: $filterSet")
@@ -588,6 +594,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
                         DashboardRefreshResult(
                             requestId = reqId,
                             directPayloadJson = polledJson ?: latestAfterAsync,
+                            isCached = false,
                         ),
                     )
                 } else {
@@ -611,15 +618,26 @@ class HondaLinkTelematicsHandler @Inject constructor(
     }
 
     private suspend fun pollCigResult(engine: String, requestId: String, headers: Map<String, String>): String? {
-        for (attempt in 1..4) {
-            delay(2.seconds)
+        for (attempt in 1..6) {
+            delay(3.seconds)
             try {
                 val resp = wscApi.getCigCommandResult(engine, requestId, headers)
                 if (resp.isSuccessful && resp.body() != null) {
-                    val bodyStr = resp.body()!!.toString()
+                    val bodyObj = resp.body()!!
+                    val bodyStr = bodyObj.toString()
                     Log.d(tag, "Polled $engine/results/$requestId (attempt $attempt): $bodyStr")
                     if (bodyStr.contains("evStatus") || bodyStr.contains("odometer") || bodyStr.contains("fuelLevel")) {
+                        parseDashboardMetrics(bodyObj)
                         return bodyStr
+                    }
+                    val status = bodyObj["status"]?.jsonPrimitive?.content
+                    if (status.equals("SUCCESS", ignoreCase = true) ||
+                        status.equals("COMPLETED", ignoreCase = true) ||
+                        status.equals("FAILURE", ignoreCase = true) ||
+                        status.equals("FAILED", ignoreCase = true)
+                    ) {
+                        Log.d(tag, "Poll for $engine/$requestId finished with status: $status")
+                        return null
                     }
                 }
             } catch (e: Exception) {

@@ -26,16 +26,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.json.JSONObject
+import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import javax.inject.Inject
 
 @HiltViewModel
@@ -59,6 +62,7 @@ class DashboardViewModel @Inject constructor(
     private var carFinderPollingJob: Job? = null
     private var carLocationPollingJob: Job? = null
     private var chargePollingJob: Job? = null
+    private var cooldownTickerJob: Job? = null
     private var pendingDialogRetry: (() -> Unit)? = null
     private var pendingBannerRetry: (() -> Unit)? = null
 
@@ -82,10 +86,12 @@ class DashboardViewModel @Inject constructor(
         refreshJob?.cancel()
         resumeJob?.cancel()
         mqttRetryJob?.cancel()
+        cooldownTickerJob?.cancel()
     }
 
     fun onForeground() {
         isInForeground = true
+        syncClarityCooldownTicker()
         if (!hasBeenBackgrounded) {
             if (refreshJob?.isActive != true) {
                 startAutoRefresh()
@@ -193,6 +199,7 @@ class DashboardViewModel @Inject constructor(
             }
 
             dismissBannerError()
+            syncClarityCooldownTicker()
             if (isEv) {
                 connectMqtt()
             } else {
@@ -421,7 +428,11 @@ class DashboardViewModel @Inject constructor(
         return sign * (deg + (min / 60.0) + (sec / 3600.0))
     }
 
-    private fun updateDashboardUi(data: JSONObject) {
+    private fun updateDashboardUi(
+        data: JSONObject,
+        isClarityVehicle: Boolean = false,
+        isCachedData: Boolean = false,
+    ) {
         val reported = data.optJSONObject("state")?.optJSONObject("reported") ?: data
         val rb = reported.optJSONObject("responseBody") ?: return
 
@@ -429,6 +440,9 @@ class DashboardViewModel @Inject constructor(
         Log.d(tag, "Updating UI with reported dashboard data. Keys: $keysList")
         val evStatus = rb.optJSONObject("evStatus")
         val vehicleInfo = evStatus?.optJSONObject("vehicleInfo")
+        if (isClarityVehicle && vehicleInfo != null) {
+            Log.d(tag, "Clarity vehicleInfo keys: ${vehicleInfo.keys().asSequence().toList()}")
+        }
         val fuelLevel = rb.optJSONObject("fuelLevel")
         val odometerData = rb.optJSONObject("odometer")
         val tireStatus = rb.optJSONObject("tireStatus")
@@ -581,6 +595,19 @@ class DashboardViewModel @Inject constructor(
             -1
         }
 
+        val formattedLastUpdated = if (isClarityVehicle) {
+            val vehicleTimestampMs = extractVehicleTimestampMillis(data)
+            formatVehicleTimestamp(vehicleTimestampMs ?: System.currentTimeMillis())
+        } else {
+            SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(Date())
+        }
+
+        val updatedStatusText = if (isClarityVehicle) {
+            if (isCachedData) "Cached Data" else "Live Data"
+        } else {
+            "Data Received"
+        }
+
         uiState = uiState.copy(
             batteryPercentage = battery ?: uiState.batteryPercentage,
             range = rangeVal ?: uiState.range,
@@ -601,8 +628,9 @@ class DashboardViewModel @Inject constructor(
             outsideTemp = parsedOutsideTemp ?: uiState.outsideTemp,
             insideTempIsCelsius = insideTempIsCelsius,
             outsideTempIsCelsius = outsideTempIsCelsius,
-            lastUpdated = SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(Date()),
-            statusText = "Data Received"
+            lastUpdated = formattedLastUpdated,
+            statusText = updatedStatusText,
+            isShowingCachedData = if (isClarityVehicle) isCachedData else uiState.isShowingCachedData,
         )
 
         viewModelScope.launch {
@@ -672,6 +700,177 @@ class DashboardViewModel @Inject constructor(
 
     companion object {
         private const val KM_PER_MILE = 1.609344
+        const val CLARITY_REFRESH_COOLDOWN_MS = 5 * 60 * 1000L
+        private const val MIN_VALID_EPOCH_MS = 946_684_800_000L // 2000-01-01T00:00:00Z
+
+        private val TIMESTAMP_KEYS = listOf(
+            "timeStamp",
+            "timestamp",
+            "infoTime",
+            "dataTime",
+            "updateTime",
+            "dateTime",
+            "lastUpdated",
+            "lastUpdatedTime",
+            "acquisitionDatetime",
+            "collectedTimestamp",
+            "collectedTimeStamp",
+            "serverTime",
+        )
+
+        fun calculateCooldownRemainingMs(
+            lastForcedRefreshMs: Long,
+            nowMs: Long = System.currentTimeMillis(),
+            cooldownMs: Long = CLARITY_REFRESH_COOLDOWN_MS,
+        ): Long {
+            if (lastForcedRefreshMs <= 0L) return 0L
+            val elapsed = nowMs - lastForcedRefreshMs
+            return if (elapsed < 0L) 0L else (cooldownMs - elapsed).coerceAtLeast(0L)
+        }
+
+        fun shouldAllowLiveClarityRefresh(
+            hasCachedData: Boolean,
+            lastForcedRefreshMs: Long,
+            nowMs: Long = System.currentTimeMillis(),
+            cooldownMs: Long = CLARITY_REFRESH_COOLDOWN_MS,
+        ): Boolean {
+            if (!hasCachedData) return true
+            return calculateCooldownRemainingMs(lastForcedRefreshMs, nowMs, cooldownMs) == 0L
+        }
+
+        fun formatCooldownRemaining(remainingSeconds: Int): String {
+            val clamped = remainingSeconds.coerceAtLeast(0)
+            val minutes = clamped / 60
+            val seconds = clamped % 60
+            return when {
+                minutes > 0 && seconds > 0 -> "${minutes}m ${seconds}s"
+                minutes > 0 -> "${minutes}m"
+                else -> "${seconds}s"
+            }
+        }
+
+        /**
+         * Extracts the vehicle/server telemetry timestamp (in epoch milliseconds) from a
+         * HondaLink / Clarity dashboard JSON response, checking nested vehicleInfo, evStatus,
+         * responseBody, and top-level fields.
+         */
+        fun extractVehicleTimestampMillis(data: JSONObject): Long? {
+            val reported = data.optJSONObject("state")?.optJSONObject("reported") ?: data
+            val rb = reported.optJSONObject("responseBody")
+            val evStatus = rb?.optJSONObject("evStatus")
+            val vehicleInfo = evStatus?.optJSONObject("vehicleInfo")
+
+            val containers = listOfNotNull(vehicleInfo, evStatus, rb, reported, data)
+            for (container in containers) {
+                for (key in TIMESTAMP_KEYS) {
+                    if (!container.has(key) || container.isNull(key)) continue
+                    val rawValue = container.opt(key)
+                    val parsed = when (rawValue) {
+                        is JSONObject -> {
+                            val isValid = rawValue.optBoolean("valid", true)
+                            if (isValid) {
+                                parseTimestampValue(rawValue.opt("value"))
+                            } else {
+                                null
+                            }
+                        }
+                        else -> parseTimestampValue(rawValue)
+                    }
+                    if (parsed != null) return parsed
+                }
+            }
+            return null
+        }
+
+        private fun parseTimestampValue(value: Any?): Long? {
+            return when (value) {
+                is Number -> normalizeEpochNumber(value.toLong())
+                is String -> parseTimestampMillis(value)
+                else -> null
+            }
+        }
+
+        private fun normalizeEpochNumber(num: Long): Long? {
+            return when {
+                num >= 1_000_000_000_000L -> num.takeIf { it >= MIN_VALID_EPOCH_MS }
+                num >= 1_000_000_000L -> (num * 1000L).takeIf { it >= MIN_VALID_EPOCH_MS }
+                else -> null
+            }
+        }
+
+        fun parseTimestampMillis(raw: String): Long? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+
+            // Pure numeric string: either compact yyyyMMddHHmmss or epoch seconds/millis
+            if (trimmed.all { it.isDigit() }) {
+                if (trimmed.length == 14 && (trimmed.startsWith("19") || trimmed.startsWith("20"))) {
+                    parseWithPattern(trimmed, "yyyyMMddHHmmss", TimeZone.getDefault())?.let { return it }
+                }
+                trimmed.toLongOrNull()?.let { normalizeEpochNumber(it) }?.let { return it }
+            }
+
+            val tzPatterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                "yyyy-MM-dd'T'HH:mm:ssZ",
+            )
+            for (pattern in tzPatterns) {
+                parseWithPattern(trimmed, pattern, TimeZone.getTimeZone("UTC"))?.let { return it }
+            }
+
+            val localPatterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSS",
+                "yyyy-MM-dd'T'HH:mm:ss",
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy/MM/dd HH:mm:ss",
+            )
+            for (pattern in localPatterns) {
+                parseWithPattern(trimmed, pattern, TimeZone.getDefault())?.let { return it }
+            }
+
+            return null
+        }
+
+        private fun parseWithPattern(input: String, pattern: String, timeZone: TimeZone): Long? {
+            return try {
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    isLenient = false
+                    this.timeZone = timeZone
+                }
+                val parsed = sdf.parse(input) ?: return null
+                parsed.time.takeIf { it >= MIN_VALID_EPOCH_MS }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
+         * Formats a telemetry timestamp using locale-aware date/time formatting:
+         * short time when on the same calendar day as [nowMs], or short date + time
+         * when from a different day.
+         */
+        fun formatVehicleTimestamp(
+            epochMs: Long,
+            nowMs: Long = System.currentTimeMillis(),
+            locale: Locale = Locale.getDefault(),
+            timeZone: TimeZone = TimeZone.getDefault(),
+        ): String {
+            val targetCal = Calendar.getInstance(timeZone, locale).apply { timeInMillis = epochMs }
+            val nowCal = Calendar.getInstance(timeZone, locale).apply { timeInMillis = nowMs }
+            val isSameDay = targetCal[Calendar.ERA] == nowCal[Calendar.ERA] &&
+                targetCal[Calendar.YEAR] == nowCal[Calendar.YEAR] &&
+                targetCal[Calendar.DAY_OF_YEAR] == nowCal[Calendar.DAY_OF_YEAR]
+
+            val formatter = if (isSameDay) {
+                DateFormat.getTimeInstance(DateFormat.SHORT, locale)
+            } else {
+                DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale)
+            }
+            formatter.timeZone = timeZone
+            return formatter.format(Date(epochMs))
+        }
 
         /**
          * Determines whether a HondaLink unit string represents kilometers (`true`),
@@ -780,9 +979,49 @@ class DashboardViewModel @Inject constructor(
         return tires
     }
 
+    private fun syncClarityCooldownTicker() {
+        cooldownTickerJob?.cancel()
+        val vin = authService.selectedVin ?: run {
+            uiState = uiState.copy(refreshCooldownRemainingSeconds = 0)
+            return
+        }
+        val vehicle = vehicleService.resolveVehicle(vin)
+        if (!vehicle.isClarityPhev) {
+            uiState = uiState.copy(
+                isShowingCachedData = false,
+                refreshCooldownRemainingSeconds = 0,
+            )
+            return
+        }
+
+        val lastForcedMs = authService.sessionManager.getLastForcedRefreshTimestampMs(vin)
+        val initialRemainingMs = calculateCooldownRemainingMs(lastForcedMs)
+        if (initialRemainingMs <= 0L) {
+            uiState = uiState.copy(refreshCooldownRemainingSeconds = 0)
+            return
+        }
+
+        cooldownTickerJob = viewModelScope.launch {
+            while (isActive) {
+                val remainingMs = calculateCooldownRemainingMs(
+                    authService.sessionManager.getLastForcedRefreshTimestampMs(vin),
+                )
+                val remainingSec = ceil(remainingMs / 1000.0).toInt().coerceAtLeast(0)
+                uiState = uiState.copy(refreshCooldownRemainingSeconds = remainingSec)
+                if (remainingSec <= 0) break
+                delay(1.seconds)
+            }
+        }
+    }
+
     fun refreshData(isUserInitiated: Boolean = false): Job {
         if (!isUserInitiated && !isInForeground) {
             Log.d(tag, "Skipping background auto-refresh while app is not in foreground")
+            return viewModelScope.launch {}
+        }
+
+        if (isUserInitiated && isRefreshing) {
+            Log.d(tag, "Refresh already in progress; ignoring duplicate user-initiated refresh")
             return viewModelScope.launch {}
         }
 
@@ -794,12 +1033,37 @@ class DashboardViewModel @Inject constructor(
             return viewModelScope.launch {}
         }
         val vehicle = vehicleService.resolveVehicle(vin)
+        val isClarity = vehicle.isClarityPhev
 
         if (!uiState.isEv) return viewModelScope.launch {}
 
+        var forceRefresh = false
+        var hitCooldownOnUserRefresh = false
+
+        if (isUserInitiated && isClarity) {
+            val hasCachedData = uiState.batteryPercentage != null || uiState.range != null
+            val lastForcedMs = authService.sessionManager.getLastForcedRefreshTimestampMs(vehicle.vin)
+            if (shouldAllowLiveClarityRefresh(hasCachedData = hasCachedData, lastForcedRefreshMs = lastForcedMs)) {
+                forceRefresh = true
+            } else {
+                hitCooldownOnUserRefresh = true
+                val remainingMs = calculateCooldownRemainingMs(lastForcedMs)
+                val remainingSec = ceil(remainingMs / 1000.0).toInt().coerceAtLeast(1)
+                val formatted = formatCooldownRemaining(remainingSec)
+                Log.d(tag, "Clarity refresh within 5-min cooldown (${remainingSec}s left); showing cached data")
+                uiState = uiState.copy(
+                    isShowingCachedData = true,
+                    refreshCooldownRemainingSeconds = remainingSec,
+                    cooldownMessage = "Showing cached data. Live refresh available in $formatted to save your car's battery.",
+                    cooldownMessageEventId = System.currentTimeMillis(),
+                )
+                syncClarityCooldownTicker()
+            }
+        }
+
         return viewModelScope.launch {
             isRefreshing = true
-            Log.d(tag, "Refreshing data and checking connection for VIN: ${vehicle.vin} (${vehicle.modelCode})")
+            Log.d(tag, "Refreshing data and checking connection for VIN: ${vehicle.vin} (${vehicle.modelCode}), forceRefresh=$forceRefresh")
 
             var dashboardFailed = false
             if (uiState.isEv) {
@@ -808,8 +1072,14 @@ class DashboardViewModel @Inject constructor(
                     connectMqtt(allowTransientRetry = !isUserInitiated)
                 }
 
-                updateStatus("Requesting update...")
-                var result = vehicleService.requestDashboardRefresh(vehicle)
+                updateStatus(
+                    when {
+                        forceRefresh -> "Refreshing from vehicle..."
+                        hitCooldownOnUserRefresh -> "Showing cached data"
+                        else -> "Requesting update..."
+                    },
+                )
+                var result = vehicleService.requestDashboardRefresh(vehicle, forceRefresh = forceRefresh)
                 // For automatic / resume refreshes, silently retry once on transient network glitches
                 // (e.g. Android still restoring network/DNS right after bringing the app to foreground).
                 if (!isUserInitiated && result.isFailure) {
@@ -830,17 +1100,37 @@ class DashboardViewModel @Inject constructor(
                             isRefreshing = false
                             return@launch
                         }
-                        result = vehicleService.requestDashboardRefresh(vehicle)
+                        result = vehicleService.requestDashboardRefresh(vehicle, forceRefresh = false)
                     }
                 }
 
                 result.onSuccess { refreshResult ->
                     dismissBannerError()
+                    if (isClarity) {
+                        if (forceRefresh) {
+                            authService.sessionManager.setLastForcedRefreshTimestampMs(
+                                vehicle.vin,
+                                System.currentTimeMillis(),
+                            )
+                            syncClarityCooldownTicker()
+                        } else {
+                            syncClarityCooldownTicker()
+                        }
+                        uiState = uiState.copy(isShowingCachedData = refreshResult.isCached)
+                    }
                     refreshResult.directPayloadJson?.let { payloadJson ->
                         try {
-                            updateDashboardUi(JSONObject(payloadJson))
+                            updateDashboardUi(
+                                data = JSONObject(payloadJson),
+                                isClarityVehicle = isClarity,
+                                isCachedData = refreshResult.isCached,
+                            )
                         } catch (e: Exception) {
                             Log.e(tag, "Failed to parse direct dashboard JSON", e)
+                        }
+                    } ?: run {
+                        if (isClarity && forceRefresh) {
+                            updateStatus("Live refresh sent")
                         }
                     }
                 }.onFailure {
@@ -980,6 +1270,7 @@ class DashboardViewModel @Inject constructor(
 
         Log.i(tag, "Changing vehicle to VIN: $vin")
         mqttClient?.disconnect()
+        cooldownTickerJob?.cancel()
 
         // This was the missing link - update persistent storage!
         authService.updateSelectedVin(vin)
@@ -1023,8 +1314,12 @@ class DashboardViewModel @Inject constructor(
             vehicles = mappedVehicles,
             scheduledChargeSummary = scheduledChargeManager.getScheduleSummary(vin),
             scheduledClimateSummary = scheduledClimateManager.getScheduleSummary(vin),
+            isShowingCachedData = false,
+            refreshCooldownRemainingSeconds = 0,
+            cooldownMessage = null,
         )
 
+        syncClarityCooldownTicker()
         if (isEv) {
             connectMqtt()
         }
@@ -1402,6 +1697,7 @@ class DashboardViewModel @Inject constructor(
         carFinderPollingJob?.cancel()
         carLocationPollingJob?.cancel()
         chargePollingJob?.cancel()
+        cooldownTickerJob?.cancel()
         super.onCleared()
     }
 

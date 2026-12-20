@@ -288,7 +288,7 @@ class UltiumEvTelematicsHandler @Inject constructor(
         )
     }
 
-    override suspend fun requestDashboard(vehicle: Vehicle): Result<DashboardRefreshResult> {
+    override suspend fun requestDashboard(vehicle: Vehicle, forceRefresh: Boolean): Result<DashboardRefreshResult> {
         val vin = vehicle.vin
         val tag = "VehicleService.DashboardReq"
         return try {

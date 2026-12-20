@@ -56,4 +56,8 @@ data class DashboardUiState(
     val vehicleLocationError: AppError? = null,
     val scheduledChargeSummary: String? = null,
     val scheduledClimateSummary: String? = null,
+    val isShowingCachedData: Boolean = false,
+    val refreshCooldownRemainingSeconds: Int = 0,
+    val cooldownMessageEventId: Long = 0L,
+    val cooldownMessage: String? = null,
 )
