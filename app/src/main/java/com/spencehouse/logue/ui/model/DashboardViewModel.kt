@@ -25,7 +25,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.cancel
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
@@ -59,10 +58,10 @@ class DashboardViewModel @Inject constructor(
     private var refreshJob: Job? = null
     private var resumeJob: Job? = null
     private var mqttRetryJob: Job? = null
-    private var carFinderPollingJob: Job? = null
-    private var carLocationPollingJob: Job? = null
-    private var chargePollingJob: Job? = null
+    private var activeCommandJob: Job? = null
     private var cooldownTickerJob: Job? = null
+    private var nextCommandId: Long = 0L
+    private var activeRefreshCount: Int = 0
     private var pendingDialogRetry: (() -> Unit)? = null
     private var pendingBannerRetry: (() -> Unit)? = null
 
@@ -1073,181 +1072,181 @@ class DashboardViewModel @Inject constructor(
         }
 
         return viewModelScope.launch {
+            activeRefreshCount++
             isRefreshing = true
-            Log.d(tag, "Refreshing data and checking connection for VIN: ${vehicle.vin} (${vehicle.modelCode}), forceRefresh=$forceRefresh")
+            try {
+                Log.d(tag, "Refreshing data and checking connection for VIN: ${vehicle.vin} (${vehicle.modelCode}), forceRefresh=$forceRefresh")
 
-            var dashboardFailed = false
-            if (uiState.isEv) {
-                // Reconnect if status or banner indicates an error or disconnect (only for Ultium MQTT vehicles)
-                if (vehicle.isUltiumEv && (uiState.bannerError != null || mqttClient?.isConnected() != true || uiState.statusText.contains("Error", ignoreCase = true) || uiState.statusText.contains("lost", ignoreCase = true))) {
-                    connectMqtt(allowTransientRetry = !isUserInitiated)
+                var dashboardFailed = false
+                if (uiState.isEv) {
+                    // Reconnect if status or banner indicates an error or disconnect (only for Ultium MQTT vehicles)
+                    if (vehicle.isUltiumEv && (uiState.bannerError != null || mqttClient?.isConnected() != true || uiState.statusText.contains("Error", ignoreCase = true) || uiState.statusText.contains("lost", ignoreCase = true))) {
+                        connectMqtt(allowTransientRetry = !isUserInitiated)
+                    }
+
+                    updateStatus(
+                        when {
+                            forceRefresh -> "Refreshing from vehicle..."
+                            hitCooldownOnUserRefresh -> "Showing cached data"
+                            else -> "Requesting update..."
+                        },
+                    )
+                    var result = vehicleService.requestDashboardRefresh(vehicle, forceRefresh = forceRefresh)
+                    // For automatic / resume refreshes, silently retry once on transient network glitches
+                    // (e.g. Android still restoring network/DNS right after bringing the app to foreground).
+                    if (!isUserInitiated && result.isFailure) {
+                        val firstError = ServerErrorParser.fromThrowable(
+                            throwable = result.exceptionOrNull()!!,
+                            actionTitle = "Refresh Failed",
+                            fallbackMessage = "Could not refresh your vehicle status from Honda's servers.",
+                        )
+                        if (firstError.isTransientNetworkError) {
+                            if (!isInForeground) {
+                                Log.d(tag, "Ignoring transient refresh failure after moving to background")
+                                return@launch
+                            }
+                            Log.d(tag, "Auto-refresh hit transient network error; retrying once in 2.5s")
+                            delay(2500.milliseconds)
+                            if (!isInForeground) {
+                                return@launch
+                            }
+                            result = vehicleService.requestDashboardRefresh(vehicle, forceRefresh = false)
+                        }
+                    }
+
+                    result.onSuccess { refreshResult ->
+                        dismissBannerError()
+                        if (isClarity) {
+                            if (forceRefresh) {
+                                authService.sessionManager.setLastForcedRefreshTimestampMs(
+                                    vehicle.vin,
+                                    System.currentTimeMillis(),
+                                )
+                                syncClarityCooldownTicker()
+                            } else {
+                                syncClarityCooldownTicker()
+                            }
+                            uiState = uiState.copy(
+                                isShowingCachedData = refreshResult.isCached,
+                                cooldownMessage = if (forceRefresh && refreshResult.isCached) {
+                                    "Refresh request sent to your vehicle. Updated data will appear once the car responds."
+                                } else {
+                                    uiState.cooldownMessage
+                                },
+                                cooldownMessageEventId = if (forceRefresh && refreshResult.isCached) {
+                                    System.currentTimeMillis()
+                                } else {
+                                    uiState.cooldownMessageEventId
+                                },
+                            )
+                        }
+                        refreshResult.directPayloadJson?.let { payloadJson ->
+                            try {
+                                updateDashboardUi(
+                                    data = JSONObject(payloadJson),
+                                    isClarityVehicle = isClarity,
+                                    isCachedData = refreshResult.isCached,
+                                )
+                            } catch (e: Exception) {
+                                Log.e(tag, "Failed to parse direct dashboard JSON", e)
+                            }
+                        } ?: run {
+                            if (isClarity && forceRefresh) {
+                                updateStatus("Live refresh sent")
+                            }
+                        }
+                    }.onFailure {
+                        dashboardFailed = true
+                        Log.e(tag, "Dashboard request failed (userInitiated=$isUserInitiated)", it)
+                        if (!isUserInitiated && !isInForeground) {
+                            Log.d(tag, "Suppressing background refresh error while app is minimized")
+                            return@launch
+                        }
+                        val appError = ServerErrorParser.fromThrowable(
+                            throwable = it,
+                            actionTitle = "Refresh Failed",
+                            fallbackMessage = "Could not refresh your vehicle status from Honda's servers.",
+                        )
+                        val errorMsg = it.message ?: ""
+                        if (errorMsg.contains("scope is invalid", ignoreCase = true) && vehicle.isUltiumEv) {
+                            updateStatus("Not an EV. OnStar must be active.")
+                            uiState = uiState.copy(isEv = false)
+                            showBannerError(appError)
+                            if (isUserInitiated) {
+                                showDialogError(appError)
+                            }
+                        } else {
+                            updateStatus("Refresh failed")
+                            showBannerError(appError) { refreshData(isUserInitiated = true) }
+                            if (isUserInitiated) {
+                                showDialogError(appError) { refreshData(isUserInitiated = true) }
+                            }
+                        }
+                    }
+                } else {
+                    updateStatus("Not an EV. OnStar must be active.")
                 }
 
-                updateStatus(
-                    when {
-                        forceRefresh -> "Refreshing from vehicle..."
-                        hitCooldownOnUserRefresh -> "Showing cached data"
-                        else -> "Requesting update..."
-                    },
-                )
-                var result = vehicleService.requestDashboardRefresh(vehicle, forceRefresh = forceRefresh)
-                // For automatic / resume refreshes, silently retry once on transient network glitches
-                // (e.g. Android still restoring network/DNS right after bringing the app to foreground).
-                if (!isUserInitiated && result.isFailure) {
-                    val firstError = ServerErrorParser.fromThrowable(
-                        throwable = result.exceptionOrNull()!!,
-                        actionTitle = "Refresh Failed",
-                        fallbackMessage = "Could not refresh your vehicle status from Honda's servers.",
+                if (!isUserInitiated && !isInForeground) {
+                    return@launch
+                }
+
+                var climateResult = vehicleService.getClimateStatus(vehicle)
+                if (!isUserInitiated && !dashboardFailed && climateResult.isFailure) {
+                    val firstClimateError = ServerErrorParser.fromThrowable(
+                        throwable = climateResult.exceptionOrNull()!!,
+                        actionTitle = "Climate Status Error",
                     )
-                    if (firstError.isTransientNetworkError) {
-                        if (!isInForeground) {
-                            Log.d(tag, "Ignoring transient refresh failure after moving to background")
-                            isRefreshing = false
-                            return@launch
-                        }
-                        Log.d(tag, "Auto-refresh hit transient network error; retrying once in 2.5s")
+                    if (firstClimateError.isTransientNetworkError && isInForeground) {
                         delay(2500.milliseconds)
-                        if (!isInForeground) {
-                            isRefreshing = false
-                            return@launch
+                        if (isInForeground) {
+                            climateResult = vehicleService.getClimateStatus(vehicle)
                         }
-                        result = vehicleService.requestDashboardRefresh(vehicle, forceRefresh = false)
                     }
                 }
 
-                result.onSuccess { refreshResult ->
-                    dismissBannerError()
-                    if (isClarity) {
-                        if (forceRefresh) {
-                            authService.sessionManager.setLastForcedRefreshTimestampMs(
-                                vehicle.vin,
-                                System.currentTimeMillis(),
-                            )
-                            syncClarityCooldownTicker()
-                        } else {
-                            syncClarityCooldownTicker()
-                        }
-                        uiState = uiState.copy(
-                            isShowingCachedData = refreshResult.isCached,
-                            cooldownMessage = if (forceRefresh && refreshResult.isCached) {
-                                "Refresh request sent to your vehicle. Updated data will appear once the car responds."
-                            } else {
-                                uiState.cooldownMessage
-                            },
-                            cooldownMessageEventId = if (forceRefresh && refreshResult.isCached) {
-                                System.currentTimeMillis()
-                            } else {
-                                uiState.cooldownMessageEventId
-                            },
+                climateResult.onSuccess {
+                    val status = it.jsonObject["climateStatus"]?.jsonPrimitive?.content ?: "OFF"
+                    Log.d(tag, "Climate status received: $status")
+                    authService.sessionManager.cachedClimateStatus = status.uppercase()
+                    val mappedVehicles = authService.vehicles.map { v ->
+                        VehicleUiModel(
+                            vin = v.vin,
+                            modelYear = v.modelYear,
+                            divisionName = v.divisionName,
+                            modelCode = v.modelCode,
+                            aliasName = v.aliasName,
+                            asset34FrontPath = v.asset34FrontPath
                         )
                     }
-                    refreshResult.directPayloadJson?.let { payloadJson ->
-                        try {
-                            updateDashboardUi(
-                                data = JSONObject(payloadJson),
-                                isClarityVehicle = isClarity,
-                                isCachedData = refreshResult.isCached,
-                            )
-                        } catch (e: Exception) {
-                            Log.e(tag, "Failed to parse direct dashboard JSON", e)
-                        }
-                    } ?: run {
-                        if (isClarity && forceRefresh) {
-                            updateStatus("Live refresh sent")
-                        }
+                    Log.d(tag, "Mapped vehicles in refreshData: $mappedVehicles")
+                    uiState = uiState.copy(
+                        climateStatus = status.uppercase(),
+                        vehicles = mappedVehicles
+                    )
+                    try {
+                        ClimateWidget().updateAll(context)
+                    } catch (e: Exception) {
+                        Log.w(tag, "Failed to update ClimateWidget", e)
                     }
                 }.onFailure {
-                    dashboardFailed = true
-                    Log.e(tag, "Dashboard request failed (userInitiated=$isUserInitiated)", it)
-                    if (!isUserInitiated && !isInForeground) {
-                        Log.d(tag, "Suppressing background refresh error while app is minimized")
-                        isRefreshing = false
-                        return@launch
-                    }
-                    val appError = ServerErrorParser.fromThrowable(
-                        throwable = it,
-                        actionTitle = "Refresh Failed",
-                        fallbackMessage = "Could not refresh your vehicle status from Honda's servers.",
-                    )
-                    val errorMsg = it.message ?: ""
-                    if (errorMsg.contains("scope is invalid", ignoreCase = true) && vehicle.isUltiumEv) {
-                        updateStatus("Not an EV. OnStar must be active.")
-                        uiState = uiState.copy(isEv = false)
-                        showBannerError(appError)
-                        if (isUserInitiated) {
-                            showDialogError(appError)
-                        }
-                    } else {
-                        updateStatus("Refresh failed")
+                    Log.e(tag, "Climate status request failed", it)
+                    if (!dashboardFailed && (isUserInitiated || isInForeground)) {
+                        val appError = ServerErrorParser.fromThrowable(
+                            throwable = it,
+                            actionTitle = "Climate Status Error",
+                            fallbackMessage = "Could not retrieve the current climate status from Honda's servers.",
+                        )
                         showBannerError(appError) { refreshData(isUserInitiated = true) }
                         if (isUserInitiated) {
                             showDialogError(appError) { refreshData(isUserInitiated = true) }
                         }
                     }
                 }
-            } else {
-                updateStatus("Not an EV. OnStar must be active.")
+            } finally {
+                activeRefreshCount = (activeRefreshCount - 1).coerceAtLeast(0)
+                isRefreshing = activeRefreshCount > 0
             }
-
-            if (!isUserInitiated && !isInForeground) {
-                isRefreshing = false
-                return@launch
-            }
-
-            var climateResult = vehicleService.getClimateStatus(vehicle)
-            if (!isUserInitiated && !dashboardFailed && climateResult.isFailure) {
-                val firstClimateError = ServerErrorParser.fromThrowable(
-                    throwable = climateResult.exceptionOrNull()!!,
-                    actionTitle = "Climate Status Error",
-                )
-                if (firstClimateError.isTransientNetworkError && isInForeground) {
-                    delay(2500.milliseconds)
-                    if (isInForeground) {
-                        climateResult = vehicleService.getClimateStatus(vehicle)
-                    }
-                }
-            }
-
-            climateResult.onSuccess {
-                val status = it.jsonObject["climateStatus"]?.jsonPrimitive?.content ?: "OFF"
-                Log.d(tag, "Climate status received: $status")
-                authService.sessionManager.cachedClimateStatus = status.uppercase()
-                val mappedVehicles = authService.vehicles.map { v ->
-                    VehicleUiModel(
-                        vin = v.vin,
-                        modelYear = v.modelYear,
-                        divisionName = v.divisionName,
-                        modelCode = v.modelCode,
-                        aliasName = v.aliasName,
-                        asset34FrontPath = v.asset34FrontPath
-                    )
-                }
-                Log.d(tag, "Mapped vehicles in refreshData: $mappedVehicles")
-                uiState = uiState.copy(
-                    climateStatus = status.uppercase(),
-                    vehicles = mappedVehicles
-                )
-                try {
-                    ClimateWidget().updateAll(context)
-                } catch (e: Exception) {
-                    Log.w(tag, "Failed to update ClimateWidget", e)
-                }
-            }.onFailure {
-                Log.e(tag, "Climate status request failed", it)
-                if (!dashboardFailed && (isUserInitiated || isInForeground)) {
-                    val appError = ServerErrorParser.fromThrowable(
-                        throwable = it,
-                        actionTitle = "Climate Status Error",
-                        fallbackMessage = "Could not retrieve the current climate status from Honda's servers.",
-                    )
-                    showBannerError(appError) { refreshData(isUserInitiated = true) }
-                    if (isUserInitiated) {
-                        showDialogError(appError) { refreshData(isUserInitiated = true) }
-                    }
-                }
-            }
-
-            isRefreshing = false
         }
     }
 
@@ -1256,7 +1255,7 @@ class DashboardViewModel @Inject constructor(
         refreshJob = viewModelScope.launch {
             while (isActive) {
                 delay(60.seconds)
-                if (isInForeground) {
+                if (isInForeground && !uiState.isCommandInProgress) {
                     Log.d(tag, "Auto-refreshing data")
                     refreshData(isUserInitiated = false)
                 }
@@ -1294,6 +1293,7 @@ class DashboardViewModel @Inject constructor(
         Log.i(tag, "Changing vehicle to VIN: $vin")
         mqttClient?.disconnect()
         cooldownTickerJob?.cancel()
+        activeCommandJob?.cancel()
 
         // This was the missing link - update persistent storage!
         authService.updateSelectedVin(vin)
@@ -1340,6 +1340,8 @@ class DashboardViewModel @Inject constructor(
             isShowingCachedData = false,
             refreshCooldownRemainingSeconds = 0,
             cooldownMessage = null,
+            activeCommand = null,
+            feedbackMessage = null,
         )
 
         syncClarityCooldownTicker()
@@ -1358,31 +1360,110 @@ class DashboardViewModel @Inject constructor(
 
     fun logout() {
         Log.i(tag, "User logged out from Dashboard")
+        activeCommandJob?.cancel()
+        uiState = uiState.copy(activeCommand = null)
         mqttClient?.disconnect()
         authService.logout()
+    }
+
+    private fun beginCommand(
+        type: RemoteCommandType,
+        label: String,
+        maxPollAttempts: Int = 0,
+    ): Long? {
+        if (uiState.activeCommand != null) {
+            Log.d(tag, "Ignoring $label because ${uiState.activeCommand?.label} is already in progress")
+            return null
+        }
+        val id = ++nextCommandId
+        uiState = uiState.copy(
+            activeCommand = ActiveCommandState(
+                id = id,
+                type = type,
+                label = label,
+                stage = CommandStage.SENDING,
+                pollAttempt = 0,
+                maxPollAttempts = maxPollAttempts,
+            ),
+        )
+        return id
+    }
+
+    private fun updateCommandStage(
+        commandId: Long,
+        stage: CommandStage,
+        pollAttempt: Int = 0,
+    ) {
+        val current = uiState.activeCommand ?: return
+        if (current.id != commandId) return
+        uiState = uiState.copy(
+            activeCommand = current.copy(
+                stage = stage,
+                pollAttempt = pollAttempt,
+            ),
+        )
+    }
+
+    private fun finishCommand(commandId: Long, feedbackMessage: String? = null) {
+        val current = uiState.activeCommand
+        val updatedActive = if (current?.id == commandId) null else current
+        uiState = if (feedbackMessage != null) {
+            uiState.copy(
+                activeCommand = updatedActive,
+                feedbackMessage = feedbackMessage,
+                feedbackMessageEventId = System.currentTimeMillis(),
+            )
+        } else {
+            uiState.copy(activeCommand = updatedActive)
+        }
+    }
+
+    /**
+     * Allows the user to stop waiting for vehicle confirmation polling once a command has already
+     * been sent, immediately re-enabling dashboard command buttons.
+     */
+    fun cancelWaitingForCommand() {
+        val current = uiState.activeCommand ?: return
+        if (current.stage != CommandStage.WAITING_FOR_VEHICLE) return
+        Log.i(tag, "User stopped waiting for ${current.label} confirmation")
+        activeCommandJob?.cancel()
+        finishCommand(
+            commandId = current.id,
+            feedbackMessage = "${current.label} was sent. Pull to refresh later to check status.",
+        )
     }
 
     fun setTargetChargeLevel(level: Int) {
         val vin = authService.selectedVin ?: return
         if (!uiState.isEv) return
         val vehicle = vehicleService.resolveVehicle(vin)
+        val commandId = beginCommand(
+            type = RemoteCommandType.SET_CHARGE_LIMIT,
+            label = "Update Charge Limit",
+        ) ?: return
 
-        viewModelScope.launch {
-            Log.d(tag, "Setting target charge level to $level%")
-            updateStatus("Updating charge limit...")
-            val result = vehicleService.setTargetChargeLevel(vehicle, level)
-            result.onSuccess {
-                updateStatus("Target charge level updated!")
-                refreshData()
-            }.onFailure {
-                Log.e(tag, "Failed to set target charge level", it)
-                val appError = ServerErrorParser.fromThrowable(
-                    throwable = it,
-                    actionTitle = "Update Charge Limit Failed",
-                    fallbackMessage = "Unable to update your target charge level. Please try again.",
-                )
-                updateStatus("Charge limit update failed")
-                showDialogError(appError) { setTargetChargeLevel(level) }
+        activeCommandJob = viewModelScope.launch {
+            try {
+                Log.d(tag, "Setting target charge level to $level%")
+                updateStatus("Updating charge limit...")
+                val result = vehicleService.setTargetChargeLevel(vehicle, level)
+                result.onSuccess {
+                    updateStatus("Target charge level updated!")
+                    refreshData().join()
+                    finishCommand(commandId, feedbackMessage = "Target charge level updated to $level%.")
+                }.onFailure {
+                    Log.e(tag, "Failed to set target charge level", it)
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Update Charge Limit Failed",
+                        fallbackMessage = "Unable to update your target charge level. Please try again.",
+                    )
+                    finishCommand(commandId)
+                    updateStatus("Charge limit update failed")
+                    showDialogError(appError) { setTargetChargeLevel(level) }
+                }
+            } finally {
+                finishCommand(commandId)
             }
         }
     }
@@ -1393,6 +1474,7 @@ class DashboardViewModel @Inject constructor(
     }
 
     private suspend fun sendCommand(
+        commandId: Long,
         name: String,
         action: suspend (String) -> Result<String?>,
         pin: String,
@@ -1411,6 +1493,7 @@ class DashboardViewModel @Inject constructor(
                 actionTitle = "$name Failed",
                 fallbackMessage = "Unable to complete the ${name.lowercase()} command. Please try again.",
             )
+            finishCommand(commandId)
             updateStatus("$name failed")
             showDialogError(appError, onRetry = onRetry)
         }
@@ -1419,152 +1502,191 @@ class DashboardViewModel @Inject constructor(
 
     fun requestVehicleLocation(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
+        val maxAttempts = 12
+        val commandId = beginCommand(
+            type = RemoteCommandType.FIND_VEHICLE,
+            label = "Find Vehicle",
+            maxPollAttempts = maxAttempts,
+        ) ?: return
+
         uiState = uiState.copy(vehicleLocationError = null)
-        viewModelScope.launch {
-            val result = sendCommand(
-                name = "Vehicle Location",
-                action = { p -> vehicleService.requestVehicleLocation(vehicle, p) },
-                pin = pin,
-                onRetry = { requestVehicleLocation(pin) },
-            )
-            result.onSuccess {
-                startCarLocationPolling(pin)
-            }.onFailure {
-                val appError = ServerErrorParser.fromThrowable(
-                    throwable = it,
-                    actionTitle = "Vehicle Location Failed",
-                    fallbackMessage = "Unable to locate your vehicle right now. Please try again.",
+        activeCommandJob = viewModelScope.launch {
+            try {
+                val result = sendCommand(
+                    commandId = commandId,
+                    name = "Vehicle Location",
+                    action = { p -> vehicleService.requestVehicleLocation(vehicle, p) },
+                    pin = pin,
+                    onRetry = { requestVehicleLocation(pin) },
                 )
-                uiState = uiState.copy(vehicleLocationError = appError)
+                result.onSuccess {
+                    pollForCarLocation(commandId = commandId, pin = pin, maxAttempts = maxAttempts)
+                }.onFailure {
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Vehicle Location Failed",
+                        fallbackMessage = "Unable to locate your vehicle right now. Please try again.",
+                    )
+                    uiState = uiState.copy(vehicleLocationError = appError)
+                }
+            } finally {
+                finishCommand(commandId)
             }
         }
     }
 
-    private fun startCarLocationPolling(pin: String) {
-        carLocationPollingJob?.cancel()
-        carLocationPollingJob = viewModelScope.launch {
-            uiState = uiState.copy(vehicleLocationError = null)
-            Log.d(tag, "Starting car location polling")
-            for (i in 1..12) {
-                if (!isActive) return@launch
-                updateStatus("Requesting location... (attempt $i)")
+    private suspend fun pollForCarLocation(commandId: Long, pin: String, maxAttempts: Int) {
+        uiState = uiState.copy(vehicleLocationError = null)
+        Log.d(tag, "Starting car location polling")
+        for (i in 1..maxAttempts) {
+            updateCommandStage(commandId, CommandStage.WAITING_FOR_VEHICLE, pollAttempt = i)
+            updateStatus("Requesting location... (attempt $i)")
 
-                if (uiState.vehicleLocation != null) {
-                    Log.i(tag, "Vehicle location found after $i polls")
-                    updateStatus("Vehicle location found.")
-                    cancel()
-                    return@launch
-                }
-                delay(5.seconds)
-                refreshData()
+            if (uiState.vehicleLocation != null) {
+                Log.i(tag, "Vehicle location found after $i polls")
+                updateStatus("Vehicle location found.")
+                finishCommand(commandId, feedbackMessage = "Vehicle location found.")
+                return
             }
-            Log.w(tag, "Car location polling timed out")
-            val timeoutError = AppError(
-                title = "Vehicle Location Timed Out",
-                message = "We did not receive a location response from your vehicle in time. Your vehicle may be parked in an area with poor cellular reception.",
-                isRetryable = true,
-            )
-            updateStatus("Vehicle location timed out")
-            uiState = uiState.copy(vehicleLocationError = timeoutError)
-            showDialogError(timeoutError) { requestVehicleLocation(pin) }
+            delay(5.seconds)
+            refreshData().join()
         }
+        Log.w(tag, "Car location polling timed out")
+        val timeoutError = AppError(
+            title = "Vehicle Location Timed Out",
+            message = "We did not receive a location response from your vehicle in time. Your vehicle may be parked in an area with poor cellular reception.",
+            isRetryable = true,
+        )
+        finishCommand(commandId)
+        updateStatus("Vehicle location timed out")
+        uiState = uiState.copy(vehicleLocationError = timeoutError)
+        showDialogError(timeoutError) { requestVehicleLocation(pin) }
     }
 
     private fun sendCarFinderCommand(
+        type: RemoteCommandType,
         name: String,
         action: suspend (String) -> Result<String?>,
         pin: String,
         targetIsOff: Boolean = false,
         onRetry: (() -> Unit)? = null,
     ) {
-        viewModelScope.launch {
-            val result = sendCommand(name, action, pin, onRetry = onRetry)
-            result.onSuccess {
-                startCarFinderPolling(targetIsOff)
-            }.onFailure {
-                uiState = uiState.copy(isFlashing = false, isHonking = false)
+        val maxAttempts = 12
+        val commandId = beginCommand(
+            type = type,
+            label = name,
+            maxPollAttempts = maxAttempts,
+        ) ?: return
+
+        activeCommandJob = viewModelScope.launch {
+            try {
+                val result = sendCommand(commandId, name, action, pin, onRetry = onRetry)
+                result.onSuccess {
+                    pollForCarFinderStatus(commandId = commandId, targetIsOff = targetIsOff, maxAttempts = maxAttempts)
+                }.onFailure {
+                    uiState = uiState.copy(isFlashing = false, isHonking = false)
+                }
+            } finally {
+                finishCommand(commandId)
             }
         }
     }
 
-    private fun startCarFinderPolling(targetIsOff: Boolean) {
-        carFinderPollingJob?.cancel()
-        carFinderPollingJob = viewModelScope.launch {
-            Log.d(tag, "Starting car finder polling for targetIsOff: $targetIsOff")
-            for (i in 1..12) { // Increased polling attempts
-                if (!isActive) return@launch
-                updateStatus("Checking status... (attempt $i)")
+    private suspend fun pollForCarFinderStatus(commandId: Long, targetIsOff: Boolean, maxAttempts: Int) {
+        Log.d(tag, "Starting car finder polling for targetIsOff: $targetIsOff")
+        for (i in 1..maxAttempts) {
+            updateCommandStage(commandId, CommandStage.WAITING_FOR_VEHICLE, pollAttempt = i)
+            updateStatus("Checking status... (attempt $i)")
 
-                val conditionMet = if (targetIsOff) {
-                    !uiState.isFlashing && !uiState.isHonking
-                } else {
-                    uiState.isFlashing || uiState.isHonking
-                }
-
-                if (conditionMet) {
-                    if (targetIsOff) {
-                        Log.i(tag, "Target status (OFF) reached after $i polls")
-                        updateStatus("Lights and Horn are off.")
-                    } else {
-                        Log.i(tag, "Target status (ON) reached after $i polls")
-                        when {
-                            uiState.isFlashing && uiState.isHonking -> updateStatus("Lights and Horn are on.")
-                            uiState.isFlashing -> updateStatus("Lights are turning on.")
-                            else -> updateStatus("Horn is turning on.")
-                        }
-                    }
-                    cancel()
-                    return@launch
-                }
-                delay(5.seconds) // Increased delay
-                refreshData() // Actively refresh data
+            val conditionMet = if (targetIsOff) {
+                !uiState.isFlashing && !uiState.isHonking
+            } else {
+                uiState.isFlashing || uiState.isHonking
             }
-            Log.w(tag, "Car finder polling timed out")
-            updateStatus("Status check timed out")
-            showDialogError(
-                AppError(
-                    title = "Vehicle Response Timed Out",
-                    message = "We did not receive confirmation from your vehicle in time. The command may still complete shortly, or your vehicle may have weak cellular signal.",
-                    isRetryable = false,
-                ),
-            )
+
+            if (conditionMet) {
+                val message = if (targetIsOff) {
+                    Log.i(tag, "Target status (OFF) reached after $i polls")
+                    "Lights and Horn are off."
+                } else {
+                    Log.i(tag, "Target status (ON) reached after $i polls")
+                    when {
+                        uiState.isFlashing && uiState.isHonking -> "Lights and Horn are on."
+                        uiState.isFlashing -> "Lights are turning on."
+                        else -> "Horn is turning on."
+                    }
+                }
+                updateStatus(message)
+                finishCommand(commandId, feedbackMessage = message)
+                return
+            }
+            delay(5.seconds)
+            refreshData().join()
         }
+        Log.w(tag, "Car finder polling timed out")
+        finishCommand(commandId)
+        updateStatus("Status check timed out")
+        showDialogError(
+            AppError(
+                title = "Vehicle Response Timed Out",
+                message = "We did not receive confirmation from your vehicle in time. The command may still complete shortly, or your vehicle may have weak cellular signal.",
+                isRetryable = false,
+            ),
+        )
     }
 
     private fun sendCommandWithPolling(
+        type: RemoteCommandType,
         name: String,
         action: suspend (String) -> Result<String?>,
         pin: String,
         targetStatus: String,
         onRetry: (() -> Unit)? = null,
     ) {
-        viewModelScope.launch {
-            Log.i(tag, "Sending command: $name")
-            updateStatus("Sending $name command...")
-            val result = action(pin)
-            result.onSuccess {
-                Log.i(tag, "Command $name sent successfully")
-                updateStatus("$name command sent!")
-                
-                if (name == "Start Climate") {
-                    val intent = Intent(context, com.spencehouse.logue.service.ClimateControlService::class.java)
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        context.startForegroundService(intent)
-                    } else {
-                        context.startService(intent)
+        val maxAttempts = 12
+        val commandId = beginCommand(
+            type = type,
+            label = name,
+            maxPollAttempts = maxAttempts,
+        ) ?: return
+
+        activeCommandJob = viewModelScope.launch {
+            try {
+                Log.i(tag, "Sending command: $name")
+                updateStatus("Sending $name command...")
+                val result = action(pin)
+                result.onSuccess {
+                    Log.i(tag, "Command $name sent successfully")
+                    updateStatus("$name command sent!")
+
+                    if (name == "Start Climate") {
+                        val intent = Intent(context, com.spencehouse.logue.service.ClimateControlService::class.java)
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            context.startForegroundService(intent)
+                        } else {
+                            context.startService(intent)
+                        }
                     }
+
+                    pollForClimateStatus(
+                        commandId = commandId,
+                        label = name,
+                        targetStatus = targetStatus,
+                        maxAttempts = maxAttempts,
+                    )
+                }.onFailure {
+                    Log.e(tag, "Command $name failed", it)
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "$name Failed",
+                        fallbackMessage = "Unable to complete the ${name.lowercase()} command. Please try again.",
+                    )
+                    finishCommand(commandId)
+                    updateStatus("$name failed")
+                    showDialogError(appError, onRetry = onRetry)
                 }
-                
-                startAggressivePolling(targetStatus)
-            }.onFailure {
-                Log.e(tag, "Command $name failed", it)
-                val appError = ServerErrorParser.fromThrowable(
-                    throwable = it,
-                    actionTitle = "$name Failed",
-                    fallbackMessage = "Unable to complete the ${name.lowercase()} command. Please try again.",
-                )
-                updateStatus("$name failed")
-                showDialogError(appError, onRetry = onRetry)
+            } finally {
+                finishCommand(commandId)
             }
         }
     }
@@ -1572,6 +1694,7 @@ class DashboardViewModel @Inject constructor(
     fun startClimate(pin: String, temp: Int) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         sendCommandWithPolling(
+            type = RemoteCommandType.START_CLIMATE,
             name = "Start Climate",
             action = { p -> vehicleService.startClimate(vehicle, p, temp) },
             pin = pin,
@@ -1583,6 +1706,7 @@ class DashboardViewModel @Inject constructor(
     fun stopClimate(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         sendCommandWithPolling(
+            type = RemoteCommandType.STOP_CLIMATE,
             name = "Stop Climate",
             action = { p -> vehicleService.stopClimate(vehicle, p) },
             pin = pin,
@@ -1593,53 +1717,87 @@ class DashboardViewModel @Inject constructor(
 
     fun startCharging(pin: String = "") {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
-        viewModelScope.launch {
-            Log.i(tag, "Sending command: Start Charging")
-            updateStatus("Sending Start Charging command...")
-            val result = vehicleService.startCharging(vehicle, pin)
-            result.onSuccess {
-                Log.i(tag, "Start Charging command sent successfully")
-                updateStatus("Start Charging command sent!")
-                startChargePolling(targetIsCharging = true)
-            }.onFailure {
-                Log.e(tag, "Start Charging failed", it)
-                val appError = ServerErrorParser.fromThrowable(
-                    throwable = it,
-                    actionTitle = "Start Charging Failed",
-                    fallbackMessage = "Unable to start charging. Make sure your vehicle is plugged in and try again.",
-                )
-                updateStatus("Start Charging failed")
-                showDialogError(appError) { startCharging(pin) }
+        val maxAttempts = 12
+        val commandId = beginCommand(
+            type = RemoteCommandType.START_CHARGING,
+            label = "Start Charging",
+            maxPollAttempts = maxAttempts,
+        ) ?: return
+
+        activeCommandJob = viewModelScope.launch {
+            try {
+                Log.i(tag, "Sending command: Start Charging")
+                updateStatus("Sending Start Charging command...")
+                val result = vehicleService.startCharging(vehicle, pin)
+                result.onSuccess {
+                    Log.i(tag, "Start Charging command sent successfully")
+                    updateStatus("Start Charging command sent!")
+                    pollForChargeStatus(
+                        commandId = commandId,
+                        label = "Start Charging",
+                        targetIsCharging = true,
+                        maxAttempts = maxAttempts,
+                    )
+                }.onFailure {
+                    Log.e(tag, "Start Charging failed", it)
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Start Charging Failed",
+                        fallbackMessage = "Unable to start charging. Make sure your vehicle is plugged in and try again.",
+                    )
+                    finishCommand(commandId)
+                    updateStatus("Start Charging failed")
+                    showDialogError(appError) { startCharging(pin) }
+                }
+            } finally {
+                finishCommand(commandId)
             }
         }
     }
 
     fun stopCharging(pin: String = "") {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
-        viewModelScope.launch {
-            Log.i(tag, "Sending command: Stop Charging")
-            updateStatus("Sending Stop Charging command...")
-            val result = vehicleService.stopCharging(vehicle, pin)
-            result.onSuccess {
-                Log.i(tag, "Stop Charging command sent successfully")
-                updateStatus("Stop Charging command sent!")
-                startChargePolling(targetIsCharging = false)
-            }.onFailure {
-                Log.e(tag, "Stop Charging failed", it)
-                val appError = ServerErrorParser.fromThrowable(
-                    throwable = it,
-                    actionTitle = "Stop Charging Failed",
-                    fallbackMessage = "Unable to stop charging. Please try again.",
-                )
-                updateStatus("Stop Charging failed")
-                showDialogError(appError) { stopCharging(pin) }
+        val maxAttempts = 12
+        val commandId = beginCommand(
+            type = RemoteCommandType.STOP_CHARGING,
+            label = "Stop Charging",
+            maxPollAttempts = maxAttempts,
+        ) ?: return
+
+        activeCommandJob = viewModelScope.launch {
+            try {
+                Log.i(tag, "Sending command: Stop Charging")
+                updateStatus("Sending Stop Charging command...")
+                val result = vehicleService.stopCharging(vehicle, pin)
+                result.onSuccess {
+                    Log.i(tag, "Stop Charging command sent successfully")
+                    updateStatus("Stop Charging command sent!")
+                    pollForChargeStatus(
+                        commandId = commandId,
+                        label = "Stop Charging",
+                        targetIsCharging = false,
+                        maxAttempts = maxAttempts,
+                    )
+                }.onFailure {
+                    Log.e(tag, "Stop Charging failed", it)
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Stop Charging Failed",
+                        fallbackMessage = "Unable to stop charging. Please try again.",
+                    )
+                    finishCommand(commandId)
+                    updateStatus("Stop Charging failed")
+                    showDialogError(appError) { stopCharging(pin) }
+                }
+            } finally {
+                finishCommand(commandId)
             }
         }
     }
 
     fun toggleFlashLights(pin: String) {
         if (uiState.isFlashing) {
-            stopFlashAndHorn(pin)
+            stopFlashAndHorn(pin, commandType = RemoteCommandType.STOP_LIGHTS)
         } else {
             flashLights(pin)
         }
@@ -1647,16 +1805,18 @@ class DashboardViewModel @Inject constructor(
 
     fun toggleSoundHorn(pin: String) {
         if (uiState.isHonking) {
-            stopFlashAndHorn(pin)
+            stopFlashAndHorn(pin, commandType = RemoteCommandType.STOP_HORN)
         } else {
             soundHorn(pin)
         }
     }
 
     fun flashLights(pin: String) {
+        if (uiState.isCommandInProgress) return
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         uiState = uiState.copy(isFlashing = true)
         sendCarFinderCommand(
+            type = RemoteCommandType.FLASH_LIGHTS,
             name = "Flash Lights",
             action = { p -> vehicleService.requestLightHorn(vehicle, p, "lgt") },
             pin = pin,
@@ -1665,9 +1825,11 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun soundHorn(pin: String) {
+        if (uiState.isCommandInProgress) return
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         uiState = uiState.copy(isHonking = true)
         sendCarFinderCommand(
+            type = RemoteCommandType.SOUND_HORN,
             name = "Sound Horn",
             action = { p -> vehicleService.requestLightHorn(vehicle, p, "hrn") },
             pin = pin,
@@ -1675,39 +1837,67 @@ class DashboardViewModel @Inject constructor(
         )
     }
 
-    fun stopFlashAndHorn(pin: String) {
+    fun stopFlashAndHorn(pin: String, commandType: RemoteCommandType = RemoteCommandType.STOP_LIGHTS) {
+        if (uiState.isCommandInProgress) return
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         uiState = uiState.copy(isFlashing = false, isHonking = false)
         sendCarFinderCommand(
+            type = commandType,
             name = "Stop Flash and Horn",
             action = { p -> vehicleService.requestStopLightHorn(vehicle, p) },
             pin = pin,
             targetIsOff = true,
-            onRetry = { stopFlashAndHorn(pin) },
+            onRetry = { stopFlashAndHorn(pin, commandType) },
         )
     }
 
     fun lockDoors(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
-        viewModelScope.launch {
-            sendCommand(
-                name = "Lock Doors",
-                action = { p -> vehicleService.requestDoorLock(vehicle, p, "alk") },
-                pin = pin,
-                onRetry = { lockDoors(pin) },
-            )
+        val commandId = beginCommand(
+            type = RemoteCommandType.LOCK_DOORS,
+            label = "Lock Doors",
+        ) ?: return
+
+        activeCommandJob = viewModelScope.launch {
+            try {
+                val result = sendCommand(
+                    commandId = commandId,
+                    name = "Lock Doors",
+                    action = { p -> vehicleService.requestDoorLock(vehicle, p, "alk") },
+                    pin = pin,
+                    onRetry = { lockDoors(pin) },
+                )
+                result.onSuccess {
+                    finishCommand(commandId, feedbackMessage = "Lock Doors command sent!")
+                }
+            } finally {
+                finishCommand(commandId)
+            }
         }
     }
 
     fun unlockDoors(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
-        viewModelScope.launch {
-            sendCommand(
-                name = "Unlock Doors",
-                action = { p -> vehicleService.requestDoorLock(vehicle, p, "dulk") },
-                pin = pin,
-                onRetry = { unlockDoors(pin) },
-            )
+        val commandId = beginCommand(
+            type = RemoteCommandType.UNLOCK_DOORS,
+            label = "Unlock Doors",
+        ) ?: return
+
+        activeCommandJob = viewModelScope.launch {
+            try {
+                val result = sendCommand(
+                    commandId = commandId,
+                    name = "Unlock Doors",
+                    action = { p -> vehicleService.requestDoorLock(vehicle, p, "dulk") },
+                    pin = pin,
+                    onRetry = { unlockDoors(pin) },
+                )
+                result.onSuccess {
+                    finishCommand(commandId, feedbackMessage = "Unlock Doors command sent!")
+                }
+            } finally {
+                finishCommand(commandId)
+            }
         }
     }
 
@@ -1717,46 +1907,69 @@ class DashboardViewModel @Inject constructor(
         refreshJob?.cancel()
         resumeJob?.cancel()
         mqttRetryJob?.cancel()
-        carFinderPollingJob?.cancel()
-        carLocationPollingJob?.cancel()
-        chargePollingJob?.cancel()
+        activeCommandJob?.cancel()
         cooldownTickerJob?.cancel()
         super.onCleared()
     }
 
-    private fun startChargePolling(targetIsCharging: Boolean) {
-        chargePollingJob?.cancel()
-        chargePollingJob = viewModelScope.launch {
-            Log.d(tag, "Starting charge polling for targetIsCharging: $targetIsCharging")
-            for (i in 1..12) {
-                if (!isActive) return@launch
-                delay(3.seconds)
-                refreshData()
-                val isCharging = uiState.chargeStatus.equals("Charging", ignoreCase = true)
-                if (targetIsCharging == isCharging) {
-                    Log.i(tag, "Target charge status reached after $i polls")
-                    updateStatus(if (targetIsCharging) "Charging started." else "Charging stopped.")
-                    cancel()
-                    return@launch
-                }
+    private suspend fun pollForChargeStatus(
+        commandId: Long,
+        label: String,
+        targetIsCharging: Boolean,
+        maxAttempts: Int,
+    ) {
+        Log.d(tag, "Starting charge polling for targetIsCharging: $targetIsCharging")
+        for (i in 1..maxAttempts) {
+            updateCommandStage(commandId, CommandStage.WAITING_FOR_VEHICLE, pollAttempt = i)
+            delay(3.seconds)
+            refreshData().join()
+            val isCharging = uiState.chargeStatus.equals("Charging", ignoreCase = true)
+            if (targetIsCharging == isCharging) {
+                Log.i(tag, "Target charge status reached after $i polls")
+                val msg = if (targetIsCharging) "Charging started." else "Charging stopped."
+                updateStatus(msg)
+                finishCommand(commandId, feedbackMessage = msg)
+                return
             }
-            Log.w(tag, "Charge polling timed out")
         }
+        Log.w(tag, "Charge polling timed out")
+        updateStatus("Charge status check timed out")
+        finishCommand(
+            commandId = commandId,
+            feedbackMessage = "$label sent, but vehicle hasn't confirmed yet. Pull to refresh shortly.",
+        )
     }
 
-    private fun startAggressivePolling(targetStatus: String) {
-        viewModelScope.launch {
-            Log.d(tag, "Starting aggressive polling for target status: $targetStatus")
-            for (i in 1..12) {
-                if (!isActive) return@launch
-                if (uiState.climateStatus == targetStatus) {
-                    Log.i(tag, "Target status reached after $i polls")
-                    updateStatus("Climate is ${targetStatus.lowercase()}.")
-                    cancel()
-                }
-                delay(5.seconds)
-                refreshData()
+    private suspend fun pollForClimateStatus(
+        commandId: Long,
+        label: String,
+        targetStatus: String,
+        maxAttempts: Int,
+    ) {
+        Log.d(tag, "Starting climate polling for target status: $targetStatus")
+        for (i in 1..maxAttempts) {
+            updateCommandStage(commandId, CommandStage.WAITING_FOR_VEHICLE, pollAttempt = i)
+            if (uiState.climateStatus == targetStatus) {
+                Log.i(tag, "Target climate status reached after $i polls")
+                val msg = "Climate is ${targetStatus.lowercase()}."
+                updateStatus(msg)
+                finishCommand(commandId, feedbackMessage = msg)
+                return
             }
+            delay(5.seconds)
+            refreshData().join()
         }
+        if (uiState.climateStatus == targetStatus) {
+            val msg = "Climate is ${targetStatus.lowercase()}."
+            updateStatus(msg)
+            finishCommand(commandId, feedbackMessage = msg)
+            return
+        }
+        Log.w(tag, "Climate polling timed out")
+        updateStatus("Climate status check timed out")
+        finishCommand(
+            commandId = commandId,
+            feedbackMessage = "$label sent, but vehicle hasn't confirmed yet. Pull to refresh shortly.",
+        )
     }
 }

@@ -3,6 +3,7 @@ package com.spencehouse.logue.ui
 import android.annotation.SuppressLint
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -58,7 +59,10 @@ import com.spencehouse.logue.di.ImageLoaderEntryPoint
 import com.spencehouse.logue.service.AppError
 import com.spencehouse.logue.ui.components.ProminentErrorCard
 import com.spencehouse.logue.ui.components.ProminentErrorDialog
+import com.spencehouse.logue.ui.model.ActiveCommandState
+import com.spencehouse.logue.ui.model.CommandStage
 import com.spencehouse.logue.ui.model.DashboardViewModel
+import com.spencehouse.logue.ui.model.RemoteCommandType
 import com.spencehouse.logue.ui.model.VehicleLocation
 import dagger.hilt.android.EntryPointAccessors
 import kotlin.math.cos
@@ -113,13 +117,28 @@ fun DashboardScreen(
         }
     }
 
+    LaunchedEffect(uiState.feedbackMessageEventId) {
+        val message = uiState.feedbackMessage
+        if (uiState.feedbackMessageEventId > 0L && !message.isNullOrEmpty()) {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short,
+            )
+        }
+    }
+
+    val areCommandButtonsDisabled = uiState.isCommandInProgress || viewModel.isRefreshing
+
     val executeOrShowPin = { actionName: String, onConfirm: (String) -> Unit ->
-        if (isClarityPhev) {
-            onConfirm(uiState.savedPin ?: "")
-        } else if (uiState.savedPin?.isNotEmpty() == true) {
-            onConfirm(uiState.savedPin)
-        } else {
-            showPinDialog = actionName to onConfirm
+        if (!areCommandButtonsDisabled) {
+            if (isClarityPhev) {
+                onConfirm(uiState.savedPin ?: "")
+            } else if (uiState.savedPin?.isNotEmpty() == true) {
+                onConfirm(uiState.savedPin)
+            } else {
+                showPinDialog = actionName to onConfirm
+            }
         }
     }
 
@@ -218,16 +237,27 @@ fun DashboardScreen(
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val isInClarityCooldown = isClarityPhev && uiState.refreshCooldownRemainingSeconds > 0
-                        IconButton(onClick = { viewModel.refreshData(isUserInitiated = true) }) {
-                            Icon(
-                                Icons.Default.Refresh,
-                                contentDescription = if (isInClarityCooldown) "Refresh (cooldown active)" else "Refresh",
-                                tint = if (isInClarityCooldown) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                }
-                            )
+                        IconButton(
+                            onClick = { viewModel.refreshData(isUserInitiated = true) },
+                            enabled = !areCommandButtonsDisabled
+                        ) {
+                            if (viewModel.isRefreshing && !uiState.isCommandInProgress) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = if (isInClarityCooldown) "Refresh (cooldown active)" else "Refresh",
+                                    tint = if (areCommandButtonsDisabled || isInClarityCooldown) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
                         }
                         IconButton(onClick = { showSettingsDialog = true }) {
                             Icon(Icons.Default.Settings, contentDescription = "Settings", tint = MaterialTheme.colorScheme.onSurface)
@@ -260,9 +290,27 @@ fun DashboardScreen(
                 }
             }
 
+            AnimatedVisibility(
+                visible = uiState.activeCommand != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                uiState.activeCommand?.let { activeCommand ->
+                    CommandStatusBanner(
+                        activeCommand = activeCommand,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        onCancelWaiting = { viewModel.cancelWaitingForCommand() },
+                    )
+                }
+            }
+
             PullToRefreshBox(
-                isRefreshing = viewModel.isRefreshing,
-                onRefresh = { viewModel.refreshData(isUserInitiated = true) },
+                isRefreshing = viewModel.isRefreshing && !uiState.isCommandInProgress,
+                onRefresh = {
+                    if (!uiState.isCommandInProgress) {
+                        viewModel.refreshData(isUserInitiated = true)
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
@@ -437,6 +485,7 @@ fun DashboardScreen(
                             chargeCompletionTime = uiState.chargeCompletionTime,
                             isPluggedIn = uiState.isPluggedIn,
                             showTargetLimit = !isClarityPhev,
+                            isBusy = areCommandButtonsDisabled,
                             onSettingsClick = { showChargeDialog = true }
                         )
                     }
@@ -447,6 +496,8 @@ fun DashboardScreen(
                             RemoteCommands(
                                 isFlashing = uiState.isFlashing,
                                 isHonking = uiState.isHonking,
+                                isBusy = areCommandButtonsDisabled,
+                                activeCommand = uiState.activeCommand,
                                 onLock = { executeOrShowPin("Lock Doors") { pin -> viewModel.lockDoors(pin) } },
                                 onUnlock = { executeOrShowPin("Unlock Doors") { pin -> viewModel.unlockDoors(pin) } },
                                 onLights = {
@@ -472,6 +523,8 @@ fun DashboardScreen(
                             outsideTempIsCelsius = uiState.outsideTempIsCelsius,
                             showTemperaturePicker = !isClarityPhev,
                             scheduleSummary = uiState.scheduledClimateSummary,
+                            isBusy = areCommandButtonsDisabled,
+                            activeCommand = uiState.activeCommand,
                             onStart = { temp ->
                                 executeOrShowPin("Start Climate") { pin -> viewModel.startClimate(pin, temp) }
                             },
@@ -489,6 +542,8 @@ fun DashboardScreen(
                                 chargeStatus = uiState.chargeStatus,
                                 isPluggedIn = uiState.isPluggedIn,
                                 scheduleSummary = uiState.scheduledChargeSummary,
+                                isBusy = areCommandButtonsDisabled,
+                                activeCommand = uiState.activeCommand,
                                 onStartCharge = {
                                     executeOrShowPin("Start Charging") { pin -> viewModel.startCharging(pin) }
                                 },
@@ -505,6 +560,8 @@ fun DashboardScreen(
                         VehicleLocationCard(
                             vehicleLocation = uiState.vehicleLocation,
                             vehicleLocationError = uiState.vehicleLocationError,
+                            isBusy = areCommandButtonsDisabled,
+                            activeCommand = uiState.activeCommand,
                             onFindVehicle = {
                                 executeOrShowPin("Find Vehicle") { pin ->
                                     viewModel.requestVehicleLocation(
@@ -630,6 +687,134 @@ fun DashboardScreen(
     }
 }
 
+@Composable
+fun CommandStatusBanner(
+    activeCommand: ActiveCommandState,
+    modifier: Modifier = Modifier,
+    onCancelWaiting: () -> Unit,
+) {
+    val isWaiting = activeCommand.stage == CommandStage.WAITING_FOR_VEHICLE
+    val hasDeterminateProgress = isWaiting && activeCommand.maxPollAttempts > 0 && activeCommand.pollAttempt > 0
+    val targetProgress = if (hasDeterminateProgress) {
+        (activeCommand.pollAttempt.toFloat() / activeCommand.maxPollAttempts.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val animatedProgress by animateFloatAsState(
+        targetValue = targetProgress,
+        label = "CommandPollProgress",
+    )
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.5.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = activeCommand.bannerTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        text = activeCommand.detailText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                    )
+                }
+                if (isWaiting) {
+                    TextButton(
+                        onClick = onCancelWaiting,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.primary,
+                        ),
+                    ) {
+                        Text(
+                            text = "Stop waiting",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+
+            if (hasDeterminateProgress) {
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineCommandStatusCaption(
+    activeCommand: ActiveCommandState?,
+    visible: Boolean,
+) {
+    AnimatedVisibility(
+        visible = visible && activeCommand != null,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically(),
+    ) {
+        activeCommand?.let { cmd ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.HourglassTop,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = cmd.inlineCardText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
 @SuppressLint("UnusedBoxWithConstraintsScope")
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -648,6 +833,7 @@ fun VehicleStatusCard(
     chargeCompletionTime: String?,
     isPluggedIn: Boolean,
     showTargetLimit: Boolean = true,
+    isBusy: Boolean = false,
     onSettingsClick: () -> Unit
 ) {
     val batteryColor = when {
@@ -768,7 +954,11 @@ fun VehicleStatusCard(
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            IconButton(onClick = onSettingsClick, modifier = Modifier.size(24.dp)) {
+                            IconButton(
+                                onClick = onSettingsClick,
+                                enabled = !isBusy,
+                                modifier = Modifier.size(24.dp)
+                            ) {
                                 Icon(Icons.Default.Settings, contentDescription = "Charge Settings", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
@@ -805,11 +995,21 @@ fun VehicleStatusCard(
 fun RemoteCommands(
     isFlashing: Boolean,
     isHonking: Boolean,
+    isBusy: Boolean = false,
+    activeCommand: ActiveCommandState? = null,
     onLock: () -> Unit,
     onUnlock: () -> Unit,
     onLights: () -> Unit,
     onHorn: () -> Unit
 ) {
+    val isLockLoading = activeCommand?.type == RemoteCommandType.LOCK_DOORS
+    val isUnlockLoading = activeCommand?.type == RemoteCommandType.UNLOCK_DOORS
+    val isLightsLoading = activeCommand?.type == RemoteCommandType.FLASH_LIGHTS ||
+        activeCommand?.type == RemoteCommandType.STOP_LIGHTS
+    val isHornLoading = activeCommand?.type == RemoteCommandType.SOUND_HORN ||
+        activeCommand?.type == RemoteCommandType.STOP_HORN
+    val isAnyRemoteCommandActive = isLockLoading || isUnlockLoading || isLightsLoading || isHornLoading
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -819,8 +1019,22 @@ fun RemoteCommands(
             Text("REMOTE COMMANDS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                CommandButton("Lock", Icons.Default.Lock, Modifier.weight(1f)) { onLock() }
-                CommandButton("Unlock", Icons.Default.LockOpen, Modifier.weight(1f)) { onUnlock() }
+                CommandButton(
+                    text = "Lock",
+                    icon = Icons.Default.Lock,
+                    modifier = Modifier.weight(1f),
+                    enabled = !isBusy,
+                    isLoading = isLockLoading,
+                    loadingText = activeCommand?.buttonProgressLabel ?: "Please wait...",
+                ) { onLock() }
+                CommandButton(
+                    text = "Unlock",
+                    icon = Icons.Default.LockOpen,
+                    modifier = Modifier.weight(1f),
+                    enabled = !isBusy,
+                    isLoading = isUnlockLoading,
+                    loadingText = activeCommand?.buttonProgressLabel ?: "Please wait...",
+                ) { onUnlock() }
             }
             Spacer(modifier = Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -830,7 +1044,15 @@ fun RemoteCommands(
                 } else {
                     ButtonDefaults.filledTonalButtonColors()
                 }
-                CommandButton(lightsButtonText, Icons.Default.Highlight, Modifier.weight(1f), colors = lightsButtonColors) { onLights() }
+                CommandButton(
+                    text = lightsButtonText,
+                    icon = Icons.Default.Highlight,
+                    modifier = Modifier.weight(1f),
+                    colors = lightsButtonColors,
+                    enabled = !isBusy,
+                    isLoading = isLightsLoading,
+                    loadingText = activeCommand?.buttonProgressLabel ?: "Please wait...",
+                ) { onLights() }
 
                 val hornButtonText = if (isHonking) "Stop Horn" else "Horn"
                 val hornButtonColors = if (isHonking) {
@@ -838,8 +1060,21 @@ fun RemoteCommands(
                 } else {
                     ButtonDefaults.filledTonalButtonColors()
                 }
-                CommandButton(hornButtonText, Icons.Default.Campaign, Modifier.weight(1f), colors = hornButtonColors) { onHorn() }
+                CommandButton(
+                    text = hornButtonText,
+                    icon = Icons.Default.Campaign,
+                    modifier = Modifier.weight(1f),
+                    colors = hornButtonColors,
+                    enabled = !isBusy,
+                    isLoading = isHornLoading,
+                    loadingText = activeCommand?.buttonProgressLabel ?: "Please wait...",
+                ) { onHorn() }
             }
+
+            InlineCommandStatusCaption(
+                activeCommand = activeCommand,
+                visible = isAnyRemoteCommandActive,
+            )
         }
     }
 }
@@ -850,10 +1085,14 @@ fun CommandButton(
     icon: ImageVector,
     modifier: Modifier = Modifier,
     colors: ButtonColors = ButtonDefaults.filledTonalButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+    enabled: Boolean = true,
+    isLoading: Boolean = false,
+    loadingText: String = "Please wait...",
     onClick: () -> Unit
 ) {
     FilledTonalButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier.defaultMinSize(minHeight = 56.dp),
         shape = MaterialTheme.shapes.medium,
         colors = colors
@@ -863,10 +1102,18 @@ fun CommandButton(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.padding(vertical = 4.dp)
         ) {
-            Icon(icon, contentDescription = null)
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            } else {
+                Icon(icon, contentDescription = null)
+            }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = text,
+                text = if (isLoading) loadingText else text,
                 style = MaterialTheme.typography.labelSmall,
                 textAlign = TextAlign.Center,
                 maxLines = 2
@@ -885,12 +1132,16 @@ fun ClimateControl(
     outsideTempIsCelsius: Boolean = false,
     showTemperaturePicker: Boolean = true,
     scheduleSummary: String? = null,
+    isBusy: Boolean = false,
+    activeCommand: ActiveCommandState? = null,
     onStart: (Int) -> Unit,
     onStop: () -> Unit,
     onScheduleClimate: () -> Unit = {}
 ) {
     var temp by remember(useCelsius) { mutableIntStateOf(if (useCelsius) 22 else 72) }
     val isOn = status != "OFF"
+    val isClimateCommandActive = activeCommand?.type == RemoteCommandType.START_CLIMATE ||
+        activeCommand?.type == RemoteCommandType.STOP_CLIMATE
     val unitSuffix = if (useCelsius) "°C" else "°F"
     val displayInsideTemp = insideTemp?.let {
         DashboardViewModel.convertTemperature(it, sourceIsCelsius = insideTempIsCelsius, targetIsCelsius = useCelsius)
@@ -959,9 +1210,13 @@ fun ClimateControl(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { temp-- }) { Icon(Icons.Default.Remove, contentDescription = "Decrease temperature") }
+                    IconButton(onClick = { temp-- }, enabled = !isBusy) {
+                        Icon(Icons.Default.Remove, contentDescription = "Decrease temperature")
+                    }
                     Text("$temp$unitSuffix", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
-                    IconButton(onClick = { temp++ }) { Icon(Icons.Default.Add, contentDescription = "Increase temperature") }
+                    IconButton(onClick = { temp++ }, enabled = !isBusy) {
+                        Icon(Icons.Default.Add, contentDescription = "Increase temperature")
+                    }
                 }
             }
 
@@ -969,15 +1224,31 @@ fun ClimateControl(
 
             Button(
                 onClick = { if (isOn) onStop() else onStart(temp) },
+                enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isOn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                 )
             ) {
-                Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (isOn) "STOP CLIMATE" else "START CLIMATE")
+                if (isClimateCommandActive) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(activeCommand?.buttonProgressLabel ?: "PLEASE WAIT...")
+                } else {
+                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (isOn) "STOP CLIMATE" else "START CLIMATE")
+                }
             }
+
+            InlineCommandStatusCaption(
+                activeCommand = activeCommand,
+                visible = isClimateCommandActive,
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -1025,11 +1296,15 @@ fun ChargeControl(
     chargeStatus: String,
     isPluggedIn: Boolean,
     scheduleSummary: String? = null,
+    isBusy: Boolean = false,
+    activeCommand: ActiveCommandState? = null,
     onStartCharge: () -> Unit,
     onStopCharge: () -> Unit,
     onScheduleCharge: () -> Unit = {}
 ) {
     val isCharging = chargeStatus.equals("Charging", ignoreCase = true)
+    val isChargeCommandActive = activeCommand?.type == RemoteCommandType.START_CHARGING ||
+        activeCommand?.type == RemoteCommandType.STOP_CHARGING
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1068,18 +1343,34 @@ fun ChargeControl(
 
             Button(
                 onClick = { if (isCharging) onStopCharge() else onStartCharge() },
+                enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isCharging) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                 )
             ) {
-                Icon(
-                    if (isCharging) Icons.Default.PowerSettingsNew else Icons.Default.Bolt,
-                    contentDescription = null
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (isCharging) "STOP CHARGING" else "START CHARGING")
+                if (isChargeCommandActive) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(activeCommand?.buttonProgressLabel ?: "PLEASE WAIT...")
+                } else {
+                    Icon(
+                        if (isCharging) Icons.Default.PowerSettingsNew else Icons.Default.Bolt,
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (isCharging) "STOP CHARGING" else "START CHARGING")
+                }
             }
+
+            InlineCommandStatusCaption(
+                activeCommand = activeCommand,
+                visible = isChargeCommandActive,
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -1126,8 +1417,12 @@ fun ChargeControl(
 fun VehicleLocationCard(
     vehicleLocation: VehicleLocation?,
     vehicleLocationError: AppError?,
+    isBusy: Boolean = false,
+    activeCommand: ActiveCommandState? = null,
     onFindVehicle: () -> Unit
 ) {
+    val isLocating = activeCommand?.type == RemoteCommandType.FIND_VEHICLE
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -1164,17 +1459,33 @@ fun VehicleLocationCard(
                 if (vehicleLocationError != null) {
                     ProminentErrorCard(
                         error = vehicleLocationError,
-                        onRetry = onFindVehicle,
+                        onRetry = if (isBusy) null else onFindVehicle,
                     )
                 } else {
                     Button(
                         onClick = onFindVehicle,
+                        enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Default.Search, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("FIND VEHICLE")
+                        if (isLocating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(activeCommand?.buttonProgressLabel ?: "PLEASE WAIT...")
+                        } else {
+                            Icon(Icons.Default.Search, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("FIND VEHICLE")
+                        }
                     }
+
+                    InlineCommandStatusCaption(
+                        activeCommand = activeCommand,
+                        visible = isLocating,
+                    )
                 }
             }
         }

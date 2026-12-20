@@ -17,6 +17,93 @@ data class VehicleLocation(
     val timestamp: Long,
 )
 
+enum class RemoteCommandType {
+    LOCK_DOORS,
+    UNLOCK_DOORS,
+    FLASH_LIGHTS,
+    STOP_LIGHTS,
+    SOUND_HORN,
+    STOP_HORN,
+    START_CLIMATE,
+    STOP_CLIMATE,
+    START_CHARGING,
+    STOP_CHARGING,
+    FIND_VEHICLE,
+    SET_CHARGE_LIMIT,
+}
+
+enum class CommandStage {
+    SENDING,
+    WAITING_FOR_VEHICLE,
+}
+
+data class ActiveCommandState(
+    val id: Long,
+    val type: RemoteCommandType,
+    val label: String,
+    val stage: CommandStage = CommandStage.SENDING,
+    val pollAttempt: Int = 0,
+    val maxPollAttempts: Int = 0,
+) {
+    val buttonProgressLabel: String
+        get() = when (stage) {
+            CommandStage.SENDING -> when (type) {
+                RemoteCommandType.LOCK_DOORS -> "Locking..."
+                RemoteCommandType.UNLOCK_DOORS -> "Unlocking..."
+                RemoteCommandType.FLASH_LIGHTS -> "Flashing..."
+                RemoteCommandType.STOP_LIGHTS,
+                RemoteCommandType.STOP_HORN -> "Stopping..."
+                RemoteCommandType.SOUND_HORN -> "Honking..."
+                RemoteCommandType.FIND_VEHICLE -> "SENDING REQUEST..."
+                RemoteCommandType.SET_CHARGE_LIMIT -> "UPDATING..."
+                RemoteCommandType.START_CLIMATE,
+                RemoteCommandType.STOP_CLIMATE,
+                RemoteCommandType.START_CHARGING,
+                RemoteCommandType.STOP_CHARGING -> "SENDING COMMAND..."
+            }
+            CommandStage.WAITING_FOR_VEHICLE -> when (type) {
+                RemoteCommandType.LOCK_DOORS -> "Locking..."
+                RemoteCommandType.UNLOCK_DOORS -> "Unlocking..."
+                RemoteCommandType.FLASH_LIGHTS -> "Flashing..."
+                RemoteCommandType.STOP_LIGHTS,
+                RemoteCommandType.STOP_HORN -> "Stopping..."
+                RemoteCommandType.SOUND_HORN -> "Honking..."
+                RemoteCommandType.START_CLIMATE -> "STARTING CLIMATE..."
+                RemoteCommandType.STOP_CLIMATE -> "STOPPING CLIMATE..."
+                RemoteCommandType.START_CHARGING -> "STARTING CHARGING..."
+                RemoteCommandType.STOP_CHARGING -> "STOPPING CHARGING..."
+                RemoteCommandType.FIND_VEHICLE -> "LOCATING VEHICLE..."
+                RemoteCommandType.SET_CHARGE_LIMIT -> "UPDATING..."
+            }
+        }
+
+    val bannerTitle: String
+        get() = when (stage) {
+            CommandStage.SENDING -> "Sending $label..."
+            CommandStage.WAITING_FOR_VEHICLE -> "$label Sent"
+        }
+
+    val detailText: String
+        get() = when (stage) {
+            CommandStage.SENDING -> "Contacting HondaLink servers. Please wait..."
+            CommandStage.WAITING_FOR_VEHICLE -> if (maxPollAttempts > 0 && pollAttempt > 0) {
+                "Waiting for vehicle to confirm ($pollAttempt/$maxPollAttempts)..."
+            } else {
+                "Waiting for vehicle to confirm..."
+            }
+        }
+
+    val inlineCardText: String
+        get() = when (stage) {
+            CommandStage.SENDING -> "Sending command to HondaLink..."
+            CommandStage.WAITING_FOR_VEHICLE -> if (maxPollAttempts > 0 && pollAttempt > 0) {
+                "Command sent · Waiting for vehicle ($pollAttempt/$maxPollAttempts)..."
+            } else {
+                "Command sent · Waiting for vehicle to confirm..."
+            }
+        }
+}
+
 data class DashboardUiState(
     val vehicleName: String = "",
     val vehicles: List<VehicleUiModel> = emptyList(),
@@ -60,4 +147,10 @@ data class DashboardUiState(
     val refreshCooldownRemainingSeconds: Int = 0,
     val cooldownMessageEventId: Long = 0L,
     val cooldownMessage: String? = null,
-)
+    val activeCommand: ActiveCommandState? = null,
+    val feedbackMessageEventId: Long = 0L,
+    val feedbackMessage: String? = null,
+) {
+    val isCommandInProgress: Boolean
+        get() = activeCommand != null
+}
