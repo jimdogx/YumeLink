@@ -59,16 +59,16 @@ class ExampleUnitTest {
         assertEquals("Unplugged", statusUnplugged)
         assertNull(voltageUnplugged)
 
-        // Plugged in but complete
+        // Plugged in but complete -> no voltage shown when not actively charging
         val (statusComplete, voltageComplete) = DashboardViewModel.formatChargeStatus(
             chargeStatus = "complete",
             plugStatus = "plugged",
             chargeMode = "1"
         )
         assertEquals("Complete", statusComplete)
-        assertEquals("240V", voltageComplete)
+        assertNull(voltageComplete)
 
-        // Actual Clarity logcat state: plugStatus="2" (locked/connected), chargeStatus="0", soc=100, chargeMode1="1"
+        // Actual Clarity logcat state: plugStatus="2" (locked/connected), chargeStatus="0", soc=100
         val (statusFinished, voltageFinished) = DashboardViewModel.formatChargeStatus(
             chargeStatus = "0",
             plugStatus = "2",
@@ -76,27 +76,28 @@ class ExampleUnitTest {
             batteryPercentage = 100
         )
         assertEquals("Complete", statusFinished)
-        assertEquals("240V", voltageFinished)
+        assertNull(voltageFinished)
 
-        // Clarity finished charging with chargeMode empty, but previous cachedVoltage=240
-        val (statusCached, voltageCached) = DashboardViewModel.formatChargeStatus(
+        // Clarity stopped charging: plugStatus="2", chargeStatus="0", soc=76, even with prior cachedVoltage
+        val (statusStopped, voltageStopped) = DashboardViewModel.formatChargeStatus(
             chargeStatus = "0",
             plugStatus = "2",
             chargeMode = null,
-            batteryPercentage = 100,
+            batteryPercentage = 76,
             cachedVoltage = 240
         )
-        assertEquals("Complete", statusCached)
-        assertEquals("240V", voltageCached)
+        assertEquals("Plugged In", statusStopped)
+        assertNull(voltageStopped)
 
         // plugStatus = "3"
-        val (statusPlug3, _) = DashboardViewModel.formatChargeStatus(
+        val (statusPlug3, voltagePlug3) = DashboardViewModel.formatChargeStatus(
             chargeStatus = "0",
             plugStatus = "3",
             chargeMode = null,
             batteryPercentage = 80
         )
         assertEquals("Plugged In", statusPlug3)
+        assertNull(voltagePlug3)
     }
 
     @Test

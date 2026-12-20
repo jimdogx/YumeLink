@@ -369,7 +369,6 @@ class DashboardViewModel @Inject constructor(
             ?: evStatus?.optString("plugStatus")?.takeIf { it.isNotEmpty() && !it.startsWith("{") }
             ?: evStatus?.optString("evPlugin")?.takeIf { it.isNotEmpty() }
         val chargeModeValue = vehicleInfo?.optJSONObject("chargeMode")?.takeIf { it.optBoolean("valid", false) }?.optString("value")?.takeIf { it.isNotEmpty() }
-            ?: vehicleInfo?.optJSONObject("chargeMode1")?.takeIf { it.optBoolean("valid", false) }?.optString("value")?.takeIf { it.isNotEmpty() }
             ?: evStatus?.optString("chargeMode")?.takeIf { it.isNotEmpty() && !it.startsWith("{") }
             ?: evStatus?.optString("chargerVoltage")?.takeIf { it.isNotEmpty() }
             ?: rb.optJSONObject("chargerPowerLevel")?.optString("value")?.takeIf { it.isNotEmpty() }
@@ -471,8 +470,8 @@ class DashboardViewModel @Inject constructor(
         authService.sessionManager.cachedIsPluggedIn = isPluggedIn
         authService.sessionManager.targetChargeLevel = targetLevel
         val voltageInt = voltage?.replace(Regex("[^0-9]"), "")?.toIntOrNull()
-        authService.sessionManager.cachedVoltage = if (isPluggedIn) {
-            voltageInt ?: authService.sessionManager.cachedVoltage.takeIf { it > 0 } ?: -1
+        authService.sessionManager.cachedVoltage = if (mainStatus == "Charging") {
+            voltageInt ?: -1
         } else {
             -1
         }
@@ -641,6 +640,10 @@ class DashboardViewModel @Inject constructor(
                 status == "charging" || status == "1" -> "Charging"
                 status == "complete" || status == "2" || (batteryPercentage != null && batteryPercentage >= 100) -> "Complete"
                 else -> "Plugged In"
+            }
+
+            if (mainStatus != "Charging") {
+                return mainStatus to null
             }
 
             val chargeModeInt = chargeMode?.toIntOrNull()

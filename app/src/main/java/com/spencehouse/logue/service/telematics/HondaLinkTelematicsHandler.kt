@@ -443,24 +443,20 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 val v = it["valid"]?.jsonPrimitive?.content
                 v == "true" || v == "1"
             }?.get("value")?.jsonPrimitive?.content
-                ?: vehicleInfo?.get("chargeMode1")?.jsonObject?.takeIf {
-                    val v = it["valid"]?.jsonPrimitive?.content
-                    v == "true" || v == "1"
-                }?.get("value")?.jsonPrimitive?.content
                 ?: evStatus["chargeMode"]?.jsonPrimitive?.content
                 ?: evStatus["chargerVoltage"]?.jsonPrimitive?.content
                 ?: responseBody["chargerPowerLevel"]?.jsonObject?.get("value")?.jsonPrimitive?.content
                 ?: responseBody["chargerVoltage"]?.jsonObject?.get("value")?.jsonPrimitive?.content
 
             if (plugRaw != null || chargeRaw != null) {
+                val isCharging = chargeRaw.equals("charging", ignoreCase = true) || chargeRaw == "1"
                 val isPlugged = plugRaw.equals("plugged", ignoreCase = true) ||
                     plugRaw == "1" || plugRaw == "2" || plugRaw == "3" ||
-                    chargeRaw.equals("charging", ignoreCase = true) ||
-                    chargeRaw == "1"
+                    isCharging
                 sessionManager.cachedIsPluggedIn = isPlugged
                 sessionManager.cachedChargeStatus = when {
                     !isPlugged -> "Unplugged"
-                    chargeRaw.equals("charging", ignoreCase = true) || chargeRaw == "1" -> "Charging"
+                    isCharging -> "Charging"
                     chargeRaw.equals("complete", ignoreCase = true) || (battery != null && battery >= 100) -> "Complete"
                     else -> "Plugged In"
                 }
@@ -471,10 +467,9 @@ class HondaLinkTelematicsHandler @Inject constructor(
                     modeInt != null && modeInt >= 100 -> modeInt
                     chargeModeRaw?.contains("120") == true -> 120
                     chargeModeRaw?.contains("240") == true -> 240
-                    sessionManager.cachedVoltage > 0 -> sessionManager.cachedVoltage
                     else -> null
                 }
-                sessionManager.cachedVoltage = if (isPlugged && cachedV != null) cachedV else if (isPlugged) sessionManager.cachedVoltage else -1
+                sessionManager.cachedVoltage = if (isCharging) (cachedV ?: -1) else -1
             }
 
             val acRaw = vehicleInfo?.get("acStatus")?.jsonObject?.get("value")?.jsonPrimitive?.content

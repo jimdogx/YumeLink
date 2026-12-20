@@ -47,8 +47,8 @@ class BatteryWidget : GlanceAppWidget() {
                 "-- $unitLabel"
             }
             val statusText = when {
-                (isPluggedIn) && (voltage > 0) -> "$chargeStatus ${voltage}V"
-                isPluggedIn -> "Plugged In"
+                isPluggedIn && chargeStatus.equals("Charging", ignoreCase = true) && voltage > 0 -> "$chargeStatus ${voltage}V"
+                isPluggedIn -> chargeStatus?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) } ?: "Plugged In"
                 else -> "Unplugged"
             }
 
