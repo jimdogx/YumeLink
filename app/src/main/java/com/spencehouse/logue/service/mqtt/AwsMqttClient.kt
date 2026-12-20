@@ -16,8 +16,13 @@ class AwsMqttClient(
 ) {
     private val tag = "AwsMqttClient"
     private var client: MqttAsyncClient? = null
+    @Volatile
+    private var isDisconnecting = false
+
+    fun isConnected(): Boolean = client?.isConnected == true
 
     fun connect() {
+        isDisconnecting = false
         try {
             val clientId = "paho${System.currentTimeMillis()}"
             val serverUri = "wss://${Config.MQTT_HOST}:443/mqtt"
@@ -46,6 +51,10 @@ class AwsMqttClient(
 
             client?.setCallback(object : MqttCallback {
                 override fun connectionLost(cause: Throwable?) {
+                    if (isDisconnecting) {
+                        Log.d(tag, "Ignoring connectionLost during deliberate disconnect")
+                        return
+                    }
                     Log.e(tag, "Connection lost", cause)
                     onError("Connection lost: ${cause?.message}")
                 }
@@ -73,6 +82,10 @@ class AwsMqttClient(
                 }
 
                 override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
+                    if (isDisconnecting) {
+                        Log.d(tag, "Ignoring connect onFailure during deliberate disconnect")
+                        return
+                    }
                     Log.e(tag, "Connect failed", exception)
                     onError("Connect failed: ${exception?.message}")
                 }
@@ -85,6 +98,7 @@ class AwsMqttClient(
     }
 
     fun disconnect() {
+        isDisconnecting = true
         try {
             if (client?.isConnected == true) {
                 client?.disconnect()

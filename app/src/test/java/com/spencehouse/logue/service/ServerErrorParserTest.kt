@@ -171,6 +171,7 @@ class ServerErrorParserTest {
         assertEquals("No Internet Connection", error.title)
         assertTrue(error.message.contains("Wi-Fi or cellular", ignoreCase = true))
         assertFalse(error.hasServerInfo)
+        assertTrue(error.isTransientNetworkError)
     }
 
     @Test
@@ -182,6 +183,18 @@ class ServerErrorParserTest {
 
         assertEquals("Request Timed Out", error.title)
         assertTrue(error.message.contains("took too long", ignoreCase = true))
+        assertTrue(error.isTransientNetworkError)
+    }
+
+    @Test
+    fun marksServerHttpErrorsAsNonTransient() {
+        val error = ServerErrorParser.fromHttpError(
+            actionTitle = "Start Climate Failed",
+            httpCode = 400,
+            rawBody = """{"status":"FAILURE","responseBody":{"errorCode":"E1","errorMessage":"Invalid PIN"}}""",
+        )
+
+        assertFalse(error.isTransientNetworkError)
     }
 
     @Test

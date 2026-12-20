@@ -21,6 +21,7 @@ data class AppError(
     val errorCode: String? = null,
     val httpStatusCode: Int? = null,
     val isRetryable: Boolean = true,
+    val isTransientNetworkError: Boolean = false,
 ) {
     val hasServerInfo: Boolean
         get() = !serverDetails.isNullOrBlank() || !errorCode.isNullOrBlank() || httpStatusCode != null
@@ -205,6 +206,7 @@ object ServerErrorParser {
                 title = "No Internet Connection",
                 message = "Unable to reach Honda's servers. Please check your Wi-Fi or cellular connection and try again.",
                 isRetryable = true,
+                isTransientNetworkError = true,
             )
         }
 
@@ -219,6 +221,7 @@ object ServerErrorParser {
                 message = "Honda's servers took too long to respond. Your vehicle may be in an area with weak cellular signal, or the server is busy. Please try again.",
                 serverDetails = cleanNonTrivialMessage(timeout.message),
                 isRetryable = true,
+                isTransientNetworkError = true,
             )
         }
 
@@ -239,6 +242,7 @@ object ServerErrorParser {
                 message = "Could not connect to Honda's servers right now. Please check your connection and try again shortly.",
                 serverDetails = cleanNonTrivialMessage(connectError.message),
                 isRetryable = true,
+                isTransientNetworkError = true,
             )
         }
 
@@ -249,6 +253,7 @@ object ServerErrorParser {
                 message = "A network problem interrupted communication with Honda's servers. Please try again.",
                 serverDetails = cleanNonTrivialMessage(ioError.message),
                 isRetryable = true,
+                isTransientNetworkError = true,
             )
         }
 
@@ -300,6 +305,7 @@ object ServerErrorParser {
                 message = "The live connection to your vehicle's telemetry service was interrupted. Pull down to refresh and reconnect.",
                 serverDetails = cleanNonTrivialMessage(rawMsg),
                 isRetryable = true,
+                isTransientNetworkError = true,
             )
         }
 

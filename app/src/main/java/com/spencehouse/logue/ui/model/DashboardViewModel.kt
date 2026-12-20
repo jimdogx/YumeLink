@@ -27,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -53,11 +54,17 @@ class DashboardViewModel @Inject constructor(
 
     private var mqttClient: AwsMqttClient? = null
     private var refreshJob: Job? = null
+    private var resumeJob: Job? = null
+    private var mqttRetryJob: Job? = null
     private var carFinderPollingJob: Job? = null
     private var carLocationPollingJob: Job? = null
     private var chargePollingJob: Job? = null
     private var pendingDialogRetry: (() -> Unit)? = null
     private var pendingBannerRetry: (() -> Unit)? = null
+
+    @Volatile
+    private var isInForeground = true
+    private var hasBeenBackgrounded = false
 
     var isRefreshing by mutableStateOf(value = false)
         private set
@@ -68,12 +75,72 @@ class DashboardViewModel @Inject constructor(
         startAutoRefresh()
     }
 
+    fun onBackground() {
+        Log.d(tag, "App moved to background; pausing auto-refresh")
+        isInForeground = false
+        hasBeenBackgrounded = true
+        refreshJob?.cancel()
+        resumeJob?.cancel()
+        mqttRetryJob?.cancel()
+    }
+
+    fun onForeground() {
+        isInForeground = true
+        if (!hasBeenBackgrounded) {
+            if (refreshJob?.isActive != true) {
+                startAutoRefresh()
+            }
+            return
+        }
+
+        Log.d(tag, "App returned to foreground; scheduling grace-period refresh")
+        // Clear any stale transient connectivity banner before re-checking
+        if (uiState.bannerError?.isTransientNetworkError == true) {
+            dismissBannerError()
+        }
+
+        resumeJob?.cancel()
+        resumeJob = viewModelScope.launch {
+            // Give Android a brief window to restore network/DNS sockets after wake/resume
+            delay(1000.milliseconds)
+            if (!isInForeground) return@launch
+
+            if (authService.vehicles.isEmpty()) {
+                initializeDashboard()
+            } else if (uiState.isEv) {
+                val vin = authService.selectedVin
+                val vehicle = vin?.let { vehicleService.resolveVehicle(it) }
+                if (vehicle != null && vehicle.isUltiumEv && mqttClient?.isConnected() != true) {
+                    connectMqtt(allowTransientRetry = true)
+                } else {
+                    refreshData(isUserInitiated = false)
+                }
+            }
+            startAutoRefresh()
+        }
+    }
+
     private fun initializeDashboard() {
         viewModelScope.launch {
             var loginError: AppError? = null
             if (authService.vehicles.isEmpty()) {
                 Log.d(tag, "Vehicles empty, attempting silent login")
-                authService.login().onFailure {
+                var loginResult = authService.login()
+                if (loginResult.isFailure) {
+                    val firstError = ServerErrorParser.fromThrowable(
+                        throwable = loginResult.exceptionOrNull()!!,
+                        actionTitle = "Unable to Connect to HondaLink",
+                        fallbackMessage = "Could not load your HondaLink account and vehicles. Please try again or sign out and sign back in.",
+                    )
+                    if (firstError.isTransientNetworkError && isInForeground) {
+                        Log.d(tag, "Silent login hit transient network error; retrying once after brief delay")
+                        delay(2000.milliseconds)
+                        if (isInForeground) {
+                            loginResult = authService.login()
+                        }
+                    }
+                }
+                loginResult.onFailure {
                     Log.e(tag, "Silent login failed during initialization", it)
                     loginError = ServerErrorParser.fromThrowable(
                         throwable = it,
@@ -117,9 +184,11 @@ class DashboardViewModel @Inject constructor(
             )
 
             if (loginError != null) {
-                updateStatus("Connection error")
-                showBannerError(loginError!!) { initializeDashboard() }
-                showDialogError(loginError!!) { initializeDashboard() }
+                if (isInForeground) {
+                    updateStatus("Connection error")
+                    showBannerError(loginError!!) { initializeDashboard() }
+                    showDialogError(loginError!!) { initializeDashboard() }
+                }
                 return@launch
             }
 
@@ -176,14 +245,19 @@ class DashboardViewModel @Inject constructor(
         return evModels.any { name.uppercase().contains(it) }
     }
 
-    private fun connectMqtt() {
+    private fun connectMqtt(allowTransientRetry: Boolean = true) {
         val vin = authService.selectedVin
         if ((vin == null) || (!uiState.isEv)) return
         val vehicle = vehicleService.resolveVehicle(vin)
 
         if (!vehicle.isUltiumEv) {
             Log.d(tag, "Vehicle ${vehicle.vin} (${vehicle.modelCode}) uses HondaLink HTTP telematics; skipping MQTT")
-            refreshData()
+            refreshData(isUserInitiated = false)
+            return
+        }
+
+        if (!isInForeground) {
+            Log.d(tag, "Skipping MQTT connect while app is in background")
             return
         }
 
@@ -194,11 +268,17 @@ class DashboardViewModel @Inject constructor(
                 val credsResult = vehicleService.getCigToken(vehicle)
                 val creds = credsResult.getOrElse {
                     Log.e(tag, "Failed to get CIG token", it)
+                    if (!isInForeground) return@launch
                     val appError = ServerErrorParser.fromThrowable(
                         throwable = it,
                         actionTitle = "Connection Authentication Failed",
                         fallbackMessage = "Could not authenticate with Honda's telemetry servers.",
                     )
+                    if (allowTransientRetry && appError.isTransientNetworkError) {
+                        Log.d(tag, "Transient error getting CIG token; retrying silently in 2.5s")
+                        scheduleSilentMqttRetry()
+                        return@launch
+                    }
                     val errorMsg = it.message ?: ""
                     if (errorMsg.contains("scope is invalid", ignoreCase = true)) {
                         updateStatus("Not an EV. OnStar must be active.")
@@ -206,7 +286,7 @@ class DashboardViewModel @Inject constructor(
                         showBannerError(appError)
                     } else {
                         updateStatus("Connection error")
-                        showBannerError(appError) { connectMqtt() }
+                        showBannerError(appError) { connectMqtt(allowTransientRetry = false) }
                     }
                     return@launch
                 }
@@ -224,30 +304,55 @@ class DashboardViewModel @Inject constructor(
                     },
                     onConnected = {
                         Log.i(tag, "MQTT Connected successfully")
+                        mqttRetryJob?.cancel()
                         dismissBannerError()
                         updateStatus("Connected")
                         refreshData(isUserInitiated = false)
                     },
                 ) { error ->
                     Log.e(tag, "MQTT Client Error: $error")
+                    if (!isInForeground) {
+                        Log.d(tag, "Suppressing MQTT disconnect error while app is in background")
+                        return@AwsMqttClient
+                    }
                     val appError = ServerErrorParser.fromThrowable(
                         throwable = Exception(error),
                         actionTitle = "Live Connection Error",
                         fallbackMessage = "Lost the live connection to Honda's telemetry service. Please try again.",
                     )
+                    if (allowTransientRetry && appError.isTransientNetworkError) {
+                        Log.d(tag, "Transient MQTT error in foreground; retrying silently in 2.5s")
+                        scheduleSilentMqttRetry()
+                        return@AwsMqttClient
+                    }
                     updateStatus("Connection error")
-                    showBannerError(appError) { connectMqtt() }
+                    showBannerError(appError) { connectMqtt(allowTransientRetry = false) }
                 }
                 mqttClient?.connect()
             } catch (e: Exception) {
                 Log.e(tag, "connectMqtt exception", e)
+                if (!isInForeground) return@launch
                 val appError = ServerErrorParser.fromThrowable(
                     throwable = e,
                     actionTitle = "Connection Error",
                     fallbackMessage = "Could not connect to Honda's telemetry service. Please try again.",
                 )
+                if (allowTransientRetry && appError.isTransientNetworkError) {
+                    scheduleSilentMqttRetry()
+                    return@launch
+                }
                 updateStatus("Connection error")
-                showBannerError(appError) { connectMqtt() }
+                showBannerError(appError) { connectMqtt(allowTransientRetry = false) }
+            }
+        }
+    }
+
+    private fun scheduleSilentMqttRetry() {
+        mqttRetryJob?.cancel()
+        mqttRetryJob = viewModelScope.launch {
+            delay(2500.milliseconds)
+            if (isInForeground && uiState.isEv) {
+                connectMqtt(allowTransientRetry = false)
             }
         }
     }
@@ -676,6 +781,11 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun refreshData(isUserInitiated: Boolean = false): Job {
+        if (!isUserInitiated && !isInForeground) {
+            Log.d(tag, "Skipping background auto-refresh while app is not in foreground")
+            return viewModelScope.launch {}
+        }
+
         val vin = authService.selectedVin
         if (vin == null) {
             if (isUserInitiated) {
@@ -694,12 +804,36 @@ class DashboardViewModel @Inject constructor(
             var dashboardFailed = false
             if (uiState.isEv) {
                 // Reconnect if status or banner indicates an error or disconnect (only for Ultium MQTT vehicles)
-                if (vehicle.isUltiumEv && (uiState.bannerError != null || uiState.statusText.contains("Error", ignoreCase = true) || uiState.statusText.contains("lost", ignoreCase = true))) {
-                    connectMqtt()
+                if (vehicle.isUltiumEv && (uiState.bannerError != null || mqttClient?.isConnected() != true || uiState.statusText.contains("Error", ignoreCase = true) || uiState.statusText.contains("lost", ignoreCase = true))) {
+                    connectMqtt(allowTransientRetry = !isUserInitiated)
                 }
 
                 updateStatus("Requesting update...")
-                val result = vehicleService.requestDashboardRefresh(vehicle)
+                var result = vehicleService.requestDashboardRefresh(vehicle)
+                // For automatic / resume refreshes, silently retry once on transient network glitches
+                // (e.g. Android still restoring network/DNS right after bringing the app to foreground).
+                if (!isUserInitiated && result.isFailure) {
+                    val firstError = ServerErrorParser.fromThrowable(
+                        throwable = result.exceptionOrNull()!!,
+                        actionTitle = "Refresh Failed",
+                        fallbackMessage = "Could not refresh your vehicle status from Honda's servers.",
+                    )
+                    if (firstError.isTransientNetworkError) {
+                        if (!isInForeground) {
+                            Log.d(tag, "Ignoring transient refresh failure after moving to background")
+                            isRefreshing = false
+                            return@launch
+                        }
+                        Log.d(tag, "Auto-refresh hit transient network error; retrying once in 2.5s")
+                        delay(2500.milliseconds)
+                        if (!isInForeground) {
+                            isRefreshing = false
+                            return@launch
+                        }
+                        result = vehicleService.requestDashboardRefresh(vehicle)
+                    }
+                }
+
                 result.onSuccess { refreshResult ->
                     dismissBannerError()
                     refreshResult.directPayloadJson?.let { payloadJson ->
@@ -711,7 +845,12 @@ class DashboardViewModel @Inject constructor(
                     }
                 }.onFailure {
                     dashboardFailed = true
-                    Log.e(tag, "Manual dashboard request failed", it)
+                    Log.e(tag, "Dashboard request failed (userInitiated=$isUserInitiated)", it)
+                    if (!isUserInitiated && !isInForeground) {
+                        Log.d(tag, "Suppressing background refresh error while app is minimized")
+                        isRefreshing = false
+                        return@launch
+                    }
                     val appError = ServerErrorParser.fromThrowable(
                         throwable = it,
                         actionTitle = "Refresh Failed",
@@ -737,7 +876,25 @@ class DashboardViewModel @Inject constructor(
                 updateStatus("Not an EV. OnStar must be active.")
             }
 
-            val climateResult = vehicleService.getClimateStatus(vehicle)
+            if (!isUserInitiated && !isInForeground) {
+                isRefreshing = false
+                return@launch
+            }
+
+            var climateResult = vehicleService.getClimateStatus(vehicle)
+            if (!isUserInitiated && !dashboardFailed && climateResult.isFailure) {
+                val firstClimateError = ServerErrorParser.fromThrowable(
+                    throwable = climateResult.exceptionOrNull()!!,
+                    actionTitle = "Climate Status Error",
+                )
+                if (firstClimateError.isTransientNetworkError && isInForeground) {
+                    delay(2500.milliseconds)
+                    if (isInForeground) {
+                        climateResult = vehicleService.getClimateStatus(vehicle)
+                    }
+                }
+            }
+
             climateResult.onSuccess {
                 val status = it.jsonObject["climateStatus"]?.jsonPrimitive?.content ?: "OFF"
                 Log.d(tag, "Climate status received: $status")
@@ -764,7 +921,7 @@ class DashboardViewModel @Inject constructor(
                 }
             }.onFailure {
                 Log.e(tag, "Climate status request failed", it)
-                if (!dashboardFailed) {
+                if (!dashboardFailed && (isUserInitiated || isInForeground)) {
                     val appError = ServerErrorParser.fromThrowable(
                         throwable = it,
                         actionTitle = "Climate Status Error",
@@ -786,8 +943,10 @@ class DashboardViewModel @Inject constructor(
         refreshJob = viewModelScope.launch {
             while (isActive) {
                 delay(60.seconds)
-                Log.d(tag, "Auto-refreshing data")
-                refreshData()
+                if (isInForeground) {
+                    Log.d(tag, "Auto-refreshing data")
+                    refreshData(isUserInitiated = false)
+                }
             }
         }
     }
@@ -1238,6 +1397,8 @@ class DashboardViewModel @Inject constructor(
         Log.d(tag, "DashboardViewModel cleared, disconnecting MQTT")
         mqttClient?.disconnect()
         refreshJob?.cancel()
+        resumeJob?.cancel()
+        mqttRetryJob?.cancel()
         carFinderPollingJob?.cancel()
         carLocationPollingJob?.cancel()
         chargePollingJob?.cancel()
