@@ -1,5 +1,10 @@
 package com.spencehouse.logue.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -19,6 +24,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.spencehouse.logue.ui.components.ProminentErrorCard
 import com.spencehouse.logue.ui.model.LoginViewModel
 
 @Composable
@@ -28,6 +34,7 @@ fun LoginScreen(
 ) {
     val uiState = viewModel.uiState
     var passwordVisible by rememberSaveable { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
 
     LaunchedEffect(uiState.loginSuccess) {
         if (uiState.loginSuccess) {
@@ -36,12 +43,18 @@ fun LoginScreen(
         }
     }
 
+    LaunchedEffect(uiState.error) {
+        if (uiState.error != null) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(24.dp)
             .imePadding()
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(scrollState),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -92,9 +105,21 @@ fun LoginScreen(
             }
         }
 
-        uiState.error?.let {
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(text = it, color = MaterialTheme.colorScheme.error)
+        AnimatedVisibility(
+            visible = uiState.error != null,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+        ) {
+            uiState.error?.let { appError ->
+                Column {
+                    Spacer(modifier = Modifier.height(20.dp))
+                    ProminentErrorCard(
+                        error = appError,
+                        onRetry = if (appError.isRetryable && !uiState.isLoading) viewModel::login else null,
+                        onDismiss = viewModel::dismissError,
+                    )
+                }
+            }
         }
     }
 }

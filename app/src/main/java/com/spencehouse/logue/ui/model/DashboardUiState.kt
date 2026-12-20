@@ -1,5 +1,7 @@
 package com.spencehouse.logue.ui.model
 
+import com.spencehouse.logue.service.AppError
+
 data class VehicleUiModel(
     val vin: String,
     val modelYear: String,
@@ -44,12 +46,14 @@ data class DashboardUiState(
     val isPluggedIn: Boolean = false,
     val targetChargeLevel: Int = 80,
     val isLoading: Boolean = false,
-    val error: String? = null,
+    val bannerError: AppError? = null,
+    val dialogError: AppError? = null,
+    val hasDialogRetry: Boolean = false,
     val savedPin: String? = null,
     val isFlashing: Boolean = false,
     val isHonking: Boolean = false,
     val vehicleLocation: VehicleLocation? = null,
-    val vehicleLocationError: String? = null,
+    val vehicleLocationError: AppError? = null,
     val scheduledChargeSummary: String? = null,
     val scheduledClimateSummary: String? = null,
 )

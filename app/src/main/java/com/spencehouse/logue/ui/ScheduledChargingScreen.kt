@@ -40,6 +40,7 @@ import com.spencehouse.logue.service.schedule.DaySchedule
 import com.spencehouse.logue.service.schedule.formatDurationText
 import com.spencehouse.logue.service.schedule.getDayName
 import com.spencehouse.logue.service.schedule.getShortDayName
+import com.spencehouse.logue.ui.components.ProminentErrorCard
 import com.spencehouse.logue.ui.model.SchedulePreset
 import com.spencehouse.logue.ui.model.ScheduledChargingViewModel
 import com.spencehouse.logue.ui.model.TimePickerType
@@ -155,6 +156,17 @@ fun ScheduledChargingScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
             contentPadding = PaddingValues(vertical = 16.dp),
         ) {
+            // Prominent Error Card
+            uiState.error?.let { appError ->
+                item {
+                    ProminentErrorCard(
+                        error = appError,
+                        onRetry = if (appError.isRetryable) ({ viewModel.saveSchedule() }) else null,
+                        onDismiss = { viewModel.dismissError() },
+                    )
+                }
+            }
+
             // Alarm Permission Banner (if Android 12+ and not granted)
             if (!canScheduleExact) {
                 item {

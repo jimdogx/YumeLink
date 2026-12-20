@@ -30,7 +30,15 @@ class AuthService @Inject constructor(
         val finalPassword = password ?: sessionManager.password
 
         if (finalUsername.isNullOrEmpty() || finalPassword.isNullOrEmpty()) {
-            return Result.failure(Exception("No credentials provided"))
+            return Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Sign In Required",
+                        message = "No HondaLink credentials are saved. Please sign in with your email and password.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         }
 
         return try {
@@ -59,16 +67,46 @@ class AuthService @Inject constructor(
             }
 
             val vehiclesResp = wscApi.getVehicles(vehicleHeaders)
-            val vehicleData = vehiclesResp.body() ?: return Result.failure(Exception("Failed to get vehicles: ${vehiclesResp.code()}"))
+            val vehicleData = vehiclesResp.body()
+            if (!vehiclesResp.isSuccessful || vehicleData == null) {
+                val errorBody = vehiclesResp.errorBody()?.string()
+                Log.e(tag, "Failed to get vehicles. Code: ${vehiclesResp.code()}, Error: $errorBody")
+                return Result.failure(
+                    ServerApiException(
+                        ServerErrorParser.fromHttpError(
+                            actionTitle = "Unable to Load Vehicles",
+                            httpCode = vehiclesResp.code(),
+                            rawBody = errorBody,
+                            fallbackMessage = "Could not load the vehicles on your HondaLink account. Please try again.",
+                        ),
+                    ),
+                )
+            }
 
             if (vehicleData.status != "SUCCESS") {
-                return Result.failure(Exception("Get vehicles failed: ${vehicleData.status}"))
+                return Result.failure(
+                    ServerApiException(
+                        ServerErrorParser.fromHttpError(
+                            actionTitle = "Unable to Load Vehicles",
+                            rawBody = vehicleData.status,
+                            fallbackMessage = "Honda's servers returned an unexpected status while loading your vehicles.",
+                        ),
+                    ),
+                )
             }
 
             this.vehicles = vehicleData.vehicleInfo
             Log.d(tag, "Fetched ${vehicles.size} vehicles")
             if (vehicles.isEmpty()) {
-                return Result.failure(Exception("No vehicles found on this account"))
+                return Result.failure(
+                    ServerApiException(
+                        AppError(
+                            title = "No Vehicles Found",
+                            message = "No vehicles were found on your HondaLink account. Please verify your vehicle is linked in the official HondaLink app.",
+                            isRetryable = false,
+                        ),
+                    ),
+                )
             }
 
             val savedVin = sessionManager.vin
@@ -79,13 +117,23 @@ class AuthService @Inject constructor(
             val currentVehicle = getSelectedVehicle()
             if (currentVehicle != null) {
                 sessionManager.saveSelectedVehicle(currentVehicle)
-                ensureAuthForVehicle(currentVehicle)
+                ensureAuthForVehicle(currentVehicle).onFailure { return Result.failure(it) }
             }
 
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e(tag, "Login exception", e)
-            Result.failure(e)
+            Result.failure(
+                if (e is ServerApiException) e
+                else ServerApiException(
+                    ServerErrorParser.fromThrowable(
+                        throwable = e,
+                        actionTitle = "Sign In Failed",
+                        fallbackMessage = "Unable to sign in to HondaLink right now. Please try again.",
+                    ),
+                    cause = e,
+                ),
+            )
         }
     }
 
@@ -100,8 +148,24 @@ class AuthService @Inject constructor(
             return Result.success(Unit)
         }
 
-        val finalUsername = sessionManager.username ?: return Result.failure(Exception("No username stored"))
-        val finalPassword = sessionManager.password ?: return Result.failure(Exception("No password stored"))
+        val finalUsername = sessionManager.username ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Sign In Required",
+                    message = "Your saved HondaLink username is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
+        val finalPassword = sessionManager.password ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Sign In Required",
+                    message = "Your saved HondaLink password is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
 
         Log.d(tag, "Switching auth token to platform $targetPlatform for VIN ${vehicle.vin} (${vehicle.modelCode})")
         return authenticateWithClient(
@@ -128,13 +192,31 @@ class AuthService @Inject constructor(
                 "client_secret" to clientSecret,
             )
         )
-        val clientRegKey = regResp.body()?.clientRegistrationKey?.clientRegKey
-            ?: return Result.failure(Exception("Failed to register client ($platformName): ${regResp.code()}"))
+        val clientRegKey = if (regResp.isSuccessful) {
+            regResp.body()?.clientRegistrationKey?.clientRegKey
+        } else {
+            null
+        }
+        if (clientRegKey == null) {
+            val regErrorBody = regResp.errorBody()?.string()
+            Log.e(tag, "Failed to register client ($platformName). Code: ${regResp.code()}, Error: $regErrorBody")
+            return Result.failure(
+                ServerApiException(
+                    ServerErrorParser.fromHttpError(
+                        actionTitle = "Sign In Failed",
+                        httpCode = regResp.code(),
+                        rawBody = regErrorBody,
+                        fallbackMessage = "Unable to register this device with Honda's servers. Please try again.",
+                    ),
+                ),
+            )
+        }
         Log.d(tag, "Client registered successfully ($platformName)")
 
         // 2. Generate Token with retry
         var attempt = 0
         var tokenResp: Response<TokenResponse>? = null
+        var lastTokenErrorBody: String? = null
         while (attempt < 3) {
             Log.d(tag, "Attempting to generate token ($platformName), attempt ${attempt + 1}")
             val tokenFields = if (useUltiumClient) {
@@ -157,14 +239,41 @@ class AuthService @Inject constructor(
             if (tokenResp.isSuccessful) {
                 break
             }
-            Log.w(tag, "Token generation failed with code: ${tokenResp.code()}. Retrying in 1 second.")
-            delay(1.seconds)
+            lastTokenErrorBody = tokenResp.errorBody()?.string()
+            Log.w(tag, "Token generation failed with code: ${tokenResp.code()}, error: $lastTokenErrorBody")
+            // Don't retry definitive credential failures
+            if (tokenResp.code() == 401 || tokenResp.code() == 403) {
+                break
+            }
+            if (attempt < 2) {
+                delay(1.seconds)
+            }
             attempt++
         }
 
-        val tokenData = tokenResp?.body() ?: return Result.failure(Exception("Auth failed ($platformName): ${tokenResp?.code()}"))
+        val tokenData = if (tokenResp?.isSuccessful == true) tokenResp.body() else null
+        if (tokenData == null) {
+            return Result.failure(
+                ServerApiException(
+                    ServerErrorParser.fromHttpError(
+                        actionTitle = "Sign In Failed",
+                        httpCode = tokenResp?.code(),
+                        rawBody = lastTokenErrorBody,
+                        fallbackMessage = "Unable to sign in to HondaLink. Please check your email and password and try again.",
+                    ),
+                ),
+            )
+        }
         if (tokenData.requestStatus != "success") {
-            return Result.failure(Exception("Auth status ($platformName): ${tokenData.requestStatus}"))
+            return Result.failure(
+                ServerApiException(
+                    ServerErrorParser.fromHttpError(
+                        actionTitle = "Sign In Failed",
+                        rawBody = tokenData.requestStatus,
+                        fallbackMessage = "Honda's servers did not approve sign-in. Please verify your email and password.",
+                    ),
+                ),
+            )
         }
 
         sessionManager.accessToken = tokenData.token.accessToken

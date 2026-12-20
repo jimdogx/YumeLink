@@ -9,7 +9,9 @@ import androidx.compose.runtime.setValue
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.spencehouse.logue.service.AppError
 import com.spencehouse.logue.service.AuthService
+import com.spencehouse.logue.service.ServerErrorParser
 import com.spencehouse.logue.service.VehicleService
 import com.spencehouse.logue.service.WearableSyncManager
 import com.spencehouse.logue.service.mqtt.AwsMqttClient
@@ -54,17 +56,31 @@ class DashboardViewModel @Inject constructor(
     private var carFinderPollingJob: Job? = null
     private var carLocationPollingJob: Job? = null
     private var chargePollingJob: Job? = null
+    private var pendingDialogRetry: (() -> Unit)? = null
+    private var pendingBannerRetry: (() -> Unit)? = null
 
     var isRefreshing by mutableStateOf(value = false)
         private set
 
     init {
         Log.d(tag, "Initializing DashboardViewModel")
+        initializeDashboard()
+        startAutoRefresh()
+    }
 
+    private fun initializeDashboard() {
         viewModelScope.launch {
+            var loginError: AppError? = null
             if (authService.vehicles.isEmpty()) {
                 Log.d(tag, "Vehicles empty, attempting silent login")
-                authService.login()
+                authService.login().onFailure {
+                    Log.e(tag, "Silent login failed during initialization", it)
+                    loginError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Unable to Connect to HondaLink",
+                        fallbackMessage = "Could not load your HondaLink account and vehicles. Please try again or sign out and sign back in.",
+                    )
+                }
             }
 
             val mappedVehicles = authService.vehicles.map {
@@ -79,9 +95,11 @@ class DashboardViewModel @Inject constructor(
             }
             Log.d(tag, "Mapped vehicles in init: $mappedVehicles")
 
-            val isEv = checkIfEv(authService.getVehicleName())
+            val vehicleName = authService.getVehicleName()
+            val hasVehicleMetadata = mappedVehicles.isNotEmpty() || authService.getSelectedVehicle() != null
+            val isEv = if (hasVehicleMetadata) checkIfEv(vehicleName) else true
             uiState = uiState.copy(
-                vehicleName = authService.getVehicleName(),
+                vehicleName = vehicleName,
                 vehicles = mappedVehicles,
                 selectedVin = authService.selectedVin,
                 isEv = isEv,
@@ -98,13 +116,59 @@ class DashboardViewModel @Inject constructor(
                 scheduledClimateSummary = authService.selectedVin?.let { scheduledClimateManager.getScheduleSummary(it) },
             )
 
+            if (loginError != null) {
+                updateStatus("Connection error")
+                showBannerError(loginError!!) { initializeDashboard() }
+                showDialogError(loginError!!) { initializeDashboard() }
+                return@launch
+            }
+
+            dismissBannerError()
             if (isEv) {
                 connectMqtt()
             } else {
                 updateStatus("Not an EV. OnStar must be active.")
             }
         }
-        startAutoRefresh()
+    }
+
+    private fun showBannerError(error: AppError, onRetry: (() -> Unit)? = null) {
+        pendingBannerRetry = onRetry
+        uiState = uiState.copy(bannerError = error)
+    }
+
+    private fun showDialogError(error: AppError, onRetry: (() -> Unit)? = null) {
+        pendingDialogRetry = onRetry
+        uiState = uiState.copy(
+            dialogError = error,
+            hasDialogRetry = onRetry != null && error.isRetryable,
+        )
+    }
+
+    fun dismissBannerError() {
+        pendingBannerRetry = null
+        uiState = uiState.copy(bannerError = null)
+    }
+
+    fun retryBannerError() {
+        val retry = pendingBannerRetry
+        dismissBannerError()
+        if (retry != null) {
+            retry()
+        } else {
+            refreshData(isUserInitiated = true)
+        }
+    }
+
+    fun dismissDialogError() {
+        pendingDialogRetry = null
+        uiState = uiState.copy(dialogError = null, hasDialogRetry = false)
+    }
+
+    fun retryDialogError() {
+        val retry = pendingDialogRetry
+        dismissDialogError()
+        retry?.invoke()
     }
 
     private fun checkIfEv(name: String): Boolean {
@@ -130,13 +194,19 @@ class DashboardViewModel @Inject constructor(
                 val credsResult = vehicleService.getCigToken(vehicle)
                 val creds = credsResult.getOrElse {
                     Log.e(tag, "Failed to get CIG token", it)
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Connection Authentication Failed",
+                        fallbackMessage = "Could not authenticate with Honda's telemetry servers.",
+                    )
                     val errorMsg = it.message ?: ""
-                    if (errorMsg.contains("Unable to resolve host")) {
-                        updateStatus("Network Error. Check connection.")
-                    } else if (errorMsg.contains("scope is invalid")) {
+                    if (errorMsg.contains("scope is invalid", ignoreCase = true)) {
                         updateStatus("Not an EV. OnStar must be active.")
+                        uiState = uiState.copy(isEv = false)
+                        showBannerError(appError)
                     } else {
-                        updateStatus("Auth Error: $errorMsg")
+                        updateStatus("Connection error")
+                        showBannerError(appError) { connectMqtt() }
                     }
                     return@launch
                 }
@@ -154,17 +224,30 @@ class DashboardViewModel @Inject constructor(
                     },
                     onConnected = {
                         Log.i(tag, "MQTT Connected successfully")
+                        dismissBannerError()
                         updateStatus("Connected")
-                        refreshData()
+                        refreshData(isUserInitiated = false)
                     },
                 ) { error ->
                     Log.e(tag, "MQTT Client Error: $error")
-                    updateStatus("Connection Error: $error")
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = Exception(error),
+                        actionTitle = "Live Connection Error",
+                        fallbackMessage = "Lost the live connection to Honda's telemetry service. Please try again.",
+                    )
+                    updateStatus("Connection error")
+                    showBannerError(appError) { connectMqtt() }
                 }
                 mqttClient?.connect()
             } catch (e: Exception) {
                 Log.e(tag, "connectMqtt exception", e)
-                updateStatus("Connection Error: ${e.message}")
+                val appError = ServerErrorParser.fromThrowable(
+                    throwable = e,
+                    actionTitle = "Connection Error",
+                    fallbackMessage = "Could not connect to Honda's telemetry service. Please try again.",
+                )
+                updateStatus("Connection error")
+                showBannerError(appError) { connectMqtt() }
             }
         }
     }
@@ -589,8 +672,14 @@ class DashboardViewModel @Inject constructor(
         return tires
     }
 
-    fun refreshData(): Job {
-        val vin = authService.selectedVin ?: return viewModelScope.launch {}
+    fun refreshData(isUserInitiated: Boolean = false): Job {
+        val vin = authService.selectedVin
+        if (vin == null) {
+            if (isUserInitiated) {
+                initializeDashboard()
+            }
+            return viewModelScope.launch {}
+        }
         val vehicle = vehicleService.resolveVehicle(vin)
 
         if (!uiState.isEv) return viewModelScope.launch {}
@@ -599,15 +688,17 @@ class DashboardViewModel @Inject constructor(
             isRefreshing = true
             Log.d(tag, "Refreshing data and checking connection for VIN: ${vehicle.vin} (${vehicle.modelCode})")
 
+            var dashboardFailed = false
             if (uiState.isEv) {
-                // Reconnect if status indicates an error or disconnect (only for Ultium MQTT vehicles)
-                if (vehicle.isUltiumEv && (uiState.statusText.contains("Error") || uiState.statusText.contains("lost"))) {
+                // Reconnect if status or banner indicates an error or disconnect (only for Ultium MQTT vehicles)
+                if (vehicle.isUltiumEv && (uiState.bannerError != null || uiState.statusText.contains("Error", ignoreCase = true) || uiState.statusText.contains("lost", ignoreCase = true))) {
                     connectMqtt()
                 }
 
                 updateStatus("Requesting update...")
                 val result = vehicleService.requestDashboardRefresh(vehicle)
                 result.onSuccess { refreshResult ->
+                    dismissBannerError()
                     refreshResult.directPayloadJson?.let { payloadJson ->
                         try {
                             updateDashboardUi(JSONObject(payloadJson))
@@ -616,15 +707,27 @@ class DashboardViewModel @Inject constructor(
                         }
                     }
                 }.onFailure {
+                    dashboardFailed = true
                     Log.e(tag, "Manual dashboard request failed", it)
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Refresh Failed",
+                        fallbackMessage = "Could not refresh your vehicle status from Honda's servers.",
+                    )
                     val errorMsg = it.message ?: ""
-                    if (errorMsg.contains("Unable to resolve host")) {
-                        updateStatus("Network Error. Check connection.")
-                    } else if (errorMsg.contains("scope is invalid") && vehicle.isUltiumEv) {
+                    if (errorMsg.contains("scope is invalid", ignoreCase = true) && vehicle.isUltiumEv) {
                         updateStatus("Not an EV. OnStar must be active.")
                         uiState = uiState.copy(isEv = false)
+                        showBannerError(appError)
+                        if (isUserInitiated) {
+                            showDialogError(appError)
+                        }
                     } else {
-                        updateStatus("Refresh failed: $errorMsg")
+                        updateStatus("Refresh failed")
+                        showBannerError(appError) { refreshData(isUserInitiated = true) }
+                        if (isUserInitiated) {
+                            showDialogError(appError) { refreshData(isUserInitiated = true) }
+                        }
                     }
                 }
             } else {
@@ -658,9 +761,16 @@ class DashboardViewModel @Inject constructor(
                 }
             }.onFailure {
                 Log.e(tag, "Climate status request failed", it)
-                val errorMsg = it.message ?: ""
-                if (errorMsg.contains("Unable to resolve host")) {
-                    updateStatus("Network Error. Check connection.")
+                if (!dashboardFailed) {
+                    val appError = ServerErrorParser.fromThrowable(
+                        throwable = it,
+                        actionTitle = "Climate Status Error",
+                        fallbackMessage = "Could not retrieve the current climate status from Honda's servers.",
+                    )
+                    showBannerError(appError) { refreshData(isUserInitiated = true) }
+                    if (isUserInitiated) {
+                        showDialogError(appError) { refreshData(isUserInitiated = true) }
+                    }
                 }
             }
 
@@ -729,6 +839,8 @@ class DashboardViewModel @Inject constructor(
         Log.d(tag, "Mapped vehicles in onVehicleChange: $mappedVehicles")
 
         val isEv = checkIfEv(authService.getVehicleName())
+        pendingBannerRetry = null
+        pendingDialogRetry = null
         uiState = uiState.copy(
             selectedVin = vin,
             vehicleName = authService.getVehicleName(),
@@ -740,6 +852,11 @@ class DashboardViewModel @Inject constructor(
             outsideTemp = null,
             insideTempIsCelsius = false,
             outsideTempIsCelsius = false,
+            bannerError = null,
+            dialogError = null,
+            hasDialogRetry = false,
+            vehicleLocation = null,
+            vehicleLocationError = null,
             statusText = if (isEv) "Switching vehicles..." else "Not an EV. OnStar must be active.",
             vehicles = mappedVehicles,
             scheduledChargeSummary = scheduledChargeManager.getScheduleSummary(vin),
@@ -772,8 +889,21 @@ class DashboardViewModel @Inject constructor(
 
         viewModelScope.launch {
             Log.d(tag, "Setting target charge level to $level%")
-            vehicleService.setTargetChargeLevel(vehicle, level)
-            refreshData()
+            updateStatus("Updating charge limit...")
+            val result = vehicleService.setTargetChargeLevel(vehicle, level)
+            result.onSuccess {
+                updateStatus("Target charge level updated!")
+                refreshData()
+            }.onFailure {
+                Log.e(tag, "Failed to set target charge level", it)
+                val appError = ServerErrorParser.fromThrowable(
+                    throwable = it,
+                    actionTitle = "Update Charge Limit Failed",
+                    fallbackMessage = "Unable to update your target charge level. Please try again.",
+                )
+                updateStatus("Charge limit update failed")
+                showDialogError(appError) { setTargetChargeLevel(level) }
+            }
         }
     }
 
@@ -782,7 +912,12 @@ class DashboardViewModel @Inject constructor(
         uiState = uiState.copy(savedPin = pin)
     }
 
-    private suspend fun sendCommand(name: String, action: suspend (String) -> Result<String?>, pin: String): Result<String?> {
+    private suspend fun sendCommand(
+        name: String,
+        action: suspend (String) -> Result<String?>,
+        pin: String,
+        onRetry: (() -> Unit)? = null,
+    ): Result<String?> {
         Log.i(tag, "Sending command: $name")
         updateStatus("Sending $name command...")
         val result = action(pin)
@@ -791,28 +926,41 @@ class DashboardViewModel @Inject constructor(
             updateStatus("$name command sent!")
         }.onFailure {
             Log.e(tag, "Command $name failed", it)
-            updateStatus("$name failed: ${it.message}")
+            val appError = ServerErrorParser.fromThrowable(
+                throwable = it,
+                actionTitle = "$name Failed",
+                fallbackMessage = "Unable to complete the ${name.lowercase()} command. Please try again.",
+            )
+            updateStatus("$name failed")
+            showDialogError(appError, onRetry = onRetry)
         }
         return result
     }
 
     fun requestVehicleLocation(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
+        uiState = uiState.copy(vehicleLocationError = null)
         viewModelScope.launch {
             val result = sendCommand(
-                "Vehicle Location",
-                { p -> vehicleService.requestVehicleLocation(vehicle, p) },
-                pin
+                name = "Vehicle Location",
+                action = { p -> vehicleService.requestVehicleLocation(vehicle, p) },
+                pin = pin,
+                onRetry = { requestVehicleLocation(pin) },
             )
             result.onSuccess {
-                startCarLocationPolling()
+                startCarLocationPolling(pin)
             }.onFailure {
-                uiState = uiState.copy(vehicleLocationError = it.message)
+                val appError = ServerErrorParser.fromThrowable(
+                    throwable = it,
+                    actionTitle = "Vehicle Location Failed",
+                    fallbackMessage = "Unable to locate your vehicle right now. Please try again.",
+                )
+                uiState = uiState.copy(vehicleLocationError = appError)
             }
         }
     }
 
-    private fun startCarLocationPolling() {
+    private fun startCarLocationPolling(pin: String) {
         carLocationPollingJob?.cancel()
         carLocationPollingJob = viewModelScope.launch {
             uiState = uiState.copy(vehicleLocationError = null)
@@ -831,13 +979,26 @@ class DashboardViewModel @Inject constructor(
                 refreshData()
             }
             Log.w(tag, "Car location polling timed out")
-            updateStatus("Failed to get vehicle location.")
+            val timeoutError = AppError(
+                title = "Vehicle Location Timed Out",
+                message = "We did not receive a location response from your vehicle in time. Your vehicle may be parked in an area with poor cellular reception.",
+                isRetryable = true,
+            )
+            updateStatus("Vehicle location timed out")
+            uiState = uiState.copy(vehicleLocationError = timeoutError)
+            showDialogError(timeoutError) { requestVehicleLocation(pin) }
         }
     }
 
-    private fun sendCarFinderCommand(name: String, action: suspend (String) -> Result<String?>, pin: String, targetIsOff: Boolean = false) {
+    private fun sendCarFinderCommand(
+        name: String,
+        action: suspend (String) -> Result<String?>,
+        pin: String,
+        targetIsOff: Boolean = false,
+        onRetry: (() -> Unit)? = null,
+    ) {
         viewModelScope.launch {
-            val result = sendCommand(name, action, pin)
+            val result = sendCommand(name, action, pin, onRetry = onRetry)
             result.onSuccess {
                 startCarFinderPolling(targetIsOff)
             }.onFailure {
@@ -879,11 +1040,24 @@ class DashboardViewModel @Inject constructor(
                 refreshData() // Actively refresh data
             }
             Log.w(tag, "Car finder polling timed out")
-            updateStatus("Failed to get status.")
+            updateStatus("Status check timed out")
+            showDialogError(
+                AppError(
+                    title = "Vehicle Response Timed Out",
+                    message = "We did not receive confirmation from your vehicle in time. The command may still complete shortly, or your vehicle may have weak cellular signal.",
+                    isRetryable = false,
+                ),
+            )
         }
     }
 
-    private fun sendCommandWithPolling(name: String, action: suspend (String) -> Result<String?>, pin: String, targetStatus: String) {
+    private fun sendCommandWithPolling(
+        name: String,
+        action: suspend (String) -> Result<String?>,
+        pin: String,
+        targetStatus: String,
+        onRetry: (() -> Unit)? = null,
+    ) {
         viewModelScope.launch {
             Log.i(tag, "Sending command: $name")
             updateStatus("Sending $name command...")
@@ -904,7 +1078,13 @@ class DashboardViewModel @Inject constructor(
                 startAggressivePolling(targetStatus)
             }.onFailure {
                 Log.e(tag, "Command $name failed", it)
-                updateStatus("$name failed: ${it.message}")
+                val appError = ServerErrorParser.fromThrowable(
+                    throwable = it,
+                    actionTitle = "$name Failed",
+                    fallbackMessage = "Unable to complete the ${name.lowercase()} command. Please try again.",
+                )
+                updateStatus("$name failed")
+                showDialogError(appError, onRetry = onRetry)
             }
         }
     }
@@ -912,20 +1092,22 @@ class DashboardViewModel @Inject constructor(
     fun startClimate(pin: String, temp: Int) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         sendCommandWithPolling(
-            "Start Climate",
-            { p -> vehicleService.startClimate(vehicle, p, temp) },
-            pin,
-            "ON"
+            name = "Start Climate",
+            action = { p -> vehicleService.startClimate(vehicle, p, temp) },
+            pin = pin,
+            targetStatus = "ON",
+            onRetry = { startClimate(pin, temp) },
         )
     }
 
     fun stopClimate(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         sendCommandWithPolling(
-            "Stop Climate",
-            { p -> vehicleService.stopClimate(vehicle, p) },
-            pin,
-            "OFF"
+            name = "Stop Climate",
+            action = { p -> vehicleService.stopClimate(vehicle, p) },
+            pin = pin,
+            targetStatus = "OFF",
+            onRetry = { stopClimate(pin) },
         )
     }
 
@@ -941,7 +1123,13 @@ class DashboardViewModel @Inject constructor(
                 startChargePolling(targetIsCharging = true)
             }.onFailure {
                 Log.e(tag, "Start Charging failed", it)
-                updateStatus("Start Charging failed: ${it.message}")
+                val appError = ServerErrorParser.fromThrowable(
+                    throwable = it,
+                    actionTitle = "Start Charging Failed",
+                    fallbackMessage = "Unable to start charging. Make sure your vehicle is plugged in and try again.",
+                )
+                updateStatus("Start Charging failed")
+                showDialogError(appError) { startCharging(pin) }
             }
         }
     }
@@ -958,7 +1146,13 @@ class DashboardViewModel @Inject constructor(
                 startChargePolling(targetIsCharging = false)
             }.onFailure {
                 Log.e(tag, "Stop Charging failed", it)
-                updateStatus("Stop Charging failed: ${it.message}")
+                val appError = ServerErrorParser.fromThrowable(
+                    throwable = it,
+                    actionTitle = "Stop Charging Failed",
+                    fallbackMessage = "Unable to stop charging. Please try again.",
+                )
+                updateStatus("Stop Charging failed")
+                showDialogError(appError) { stopCharging(pin) }
             }
         }
     }
@@ -983,9 +1177,10 @@ class DashboardViewModel @Inject constructor(
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         uiState = uiState.copy(isFlashing = true)
         sendCarFinderCommand(
-            "Flash Lights",
-            { p -> vehicleService.requestLightHorn(vehicle, p, "lgt") },
-            pin
+            name = "Flash Lights",
+            action = { p -> vehicleService.requestLightHorn(vehicle, p, "lgt") },
+            pin = pin,
+            onRetry = { flashLights(pin) },
         )
     }
 
@@ -993,9 +1188,10 @@ class DashboardViewModel @Inject constructor(
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         uiState = uiState.copy(isHonking = true)
         sendCarFinderCommand(
-            "Sound Horn",
-            { p -> vehicleService.requestLightHorn(vehicle, p, "hrn") },
-            pin
+            name = "Sound Horn",
+            action = { p -> vehicleService.requestLightHorn(vehicle, p, "hrn") },
+            pin = pin,
+            onRetry = { soundHorn(pin) },
         )
     }
 
@@ -1003,28 +1199,35 @@ class DashboardViewModel @Inject constructor(
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         uiState = uiState.copy(isFlashing = false, isHonking = false)
         sendCarFinderCommand(
-            "Stop Flash and Horn",
-            { p -> vehicleService.requestStopLightHorn(vehicle, p) },
-            pin,
-            targetIsOff = true
+            name = "Stop Flash and Horn",
+            action = { p -> vehicleService.requestStopLightHorn(vehicle, p) },
+            pin = pin,
+            targetIsOff = true,
+            onRetry = { stopFlashAndHorn(pin) },
         )
     }
 
     fun lockDoors(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         viewModelScope.launch {
-            sendCommand("Lock Doors", { p ->
-                vehicleService.requestDoorLock(vehicle, p, "alk")
-            }, pin)
+            sendCommand(
+                name = "Lock Doors",
+                action = { p -> vehicleService.requestDoorLock(vehicle, p, "alk") },
+                pin = pin,
+                onRetry = { lockDoors(pin) },
+            )
         }
     }
 
     fun unlockDoors(pin: String) {
         val vehicle = vehicleService.resolveVehicle(authService.selectedVin ?: return)
         viewModelScope.launch {
-            sendCommand("Unlock Doors", { p ->
-                vehicleService.requestDoorLock(vehicle, p, "dulk")
-            }, pin)
+            sendCommand(
+                name = "Unlock Doors",
+                action = { p -> vehicleService.requestDoorLock(vehicle, p, "dulk") },
+                pin = pin,
+                onRetry = { unlockDoors(pin) },
+            )
         }
     }
 

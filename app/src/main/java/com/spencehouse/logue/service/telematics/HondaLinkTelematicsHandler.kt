@@ -1,9 +1,12 @@
 package com.spencehouse.logue.service.telematics
 
 import android.util.Log
+import com.spencehouse.logue.service.AppError
 import com.spencehouse.logue.service.AuthService
 import com.spencehouse.logue.service.Config
 import com.spencehouse.logue.service.DashboardData
+import com.spencehouse.logue.service.ServerApiException
+import com.spencehouse.logue.service.ServerErrorParser
 import com.spencehouse.logue.service.SessionManager
 import com.spencehouse.logue.service.remote.HondaWscApi
 import com.spencehouse.logue.service.remote.dto.AcSetting
@@ -58,6 +61,24 @@ class HondaLinkTelematicsHandler @Inject constructor(
     private fun isClarityPhev(vehicle: Vehicle): Boolean =
         vehicle.modelCode.uppercase(Locale.US).contains("CLARITY")
 
+    private fun serverFailure(
+        actionTitle: String,
+        httpCode: Int? = null,
+        rawBody: String? = null,
+        statusHeader: String? = null,
+        fallbackMessage: String,
+    ): Result<Nothing> = Result.failure(
+        ServerApiException(
+            ServerErrorParser.fromHttpError(
+                actionTitle = actionTitle,
+                httpCode = httpCode,
+                rawBody = rawBody,
+                statusHeader = statusHeader,
+                fallbackMessage = fallbackMessage,
+            ),
+        ),
+    )
+
     private var claritySessionCookies: String? = null
     private var clarityCookiesExpiryTime: Long = 0L
 
@@ -87,12 +108,27 @@ class HondaLinkTelematicsHandler @Inject constructor(
 
             val authResp = wscApi.getClarityVinServiceAuth(authHeaders)
             if (!authResp.isSuccessful) {
-                return Result.failure(Exception("VinServiceAuth failed with code ${authResp.code()}"))
+                val errorBody = authResp.errorBody()?.string()
+                return serverFailure(
+                    actionTitle = "HondaLink Session Failed",
+                    httpCode = authResp.code(),
+                    rawBody = errorBody,
+                    statusHeader = authResp.headers()["X-Status-Code"],
+                    fallbackMessage = "Could not start a remote command session with HondaLink servers.",
+                )
             }
 
             val setCookies = authResp.headers().values("Set-Cookie")
             if (setCookies.isEmpty()) {
-                return Result.failure(Exception("VinServiceAuth returned no Set-Cookie headers"))
+                return Result.failure(
+                    ServerApiException(
+                        AppError(
+                            title = "HondaLink Session Failed",
+                            message = "Honda's servers did not return a valid session token. Please try again.",
+                            errorCode = authResp.headers()["X-Status-Code"],
+                        ),
+                    ),
+                )
             }
 
             val cookieHeader = setCookies.map { it.substringBefore(";") }.joinToString("; ")
@@ -109,7 +145,15 @@ class HondaLinkTelematicsHandler @Inject constructor(
 
     private suspend fun getClarityGtcHeaders(vehicle: Vehicle, cookies: String): Result<Map<String, String>> {
         authService.ensureAuthForVehicle(vehicle).onFailure { return Result.failure(it) }
-        val accessToken = sessionManager.accessToken ?: return Result.failure(Exception("No access token"))
+        val accessToken = sessionManager.accessToken ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Session Expired",
+                    message = "Your HondaLink access token is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
         val authDate = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         return Result.success(
             mapOf(
@@ -125,7 +169,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
         )
     }
 
-    private suspend fun sendClarityRemoteCommand(vehicle: Vehicle, requestDataJson: String): Result<String> {
+    private suspend fun sendClarityRemoteCommand(
+        vehicle: Vehicle,
+        requestDataJson: String,
+        actionTitle: String,
+        fallbackMessage: String,
+    ): Result<String> {
         return try {
             var cookies = ensureClaritySessionCookies().getOrElse { return Result.failure(it) }
             var headers = getClarityGtcHeaders(vehicle, cookies).getOrElse { return Result.failure(it) }
@@ -144,7 +193,8 @@ class HondaLinkTelematicsHandler @Inject constructor(
             val rawBody = resp.body()?.string()
             val errorBody = resp.errorBody()?.string()
             val responseString = rawBody ?: errorBody ?: ""
-            Log.d(tag, "Clarity RegisterRemoteList response: HTTP ${resp.code()}, X-Status-Code=${resp.headers()["X-Status-Code"]}, body=$responseString")
+            val finalStatusHeader = resp.headers()["X-Status-Code"]
+            Log.d(tag, "Clarity RegisterRemoteList response: HTTP ${resp.code()}, X-Status-Code=$finalStatusHeader, body=$responseString")
 
             if (resp.isSuccessful && responseString.isNotEmpty()) {
                 val json = try {
@@ -159,10 +209,22 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 if (responseStatus == "OK" || (resultStatus != null && resultStatus != "Failure")) {
                     Result.success(resultStatus ?: "CLARITY_REMOTE_OK")
                 } else {
-                    Result.failure(Exception("Clarity remote command rejected: $responseString"))
+                    serverFailure(
+                        actionTitle = actionTitle,
+                        httpCode = null,
+                        rawBody = responseString,
+                        statusHeader = finalStatusHeader,
+                        fallbackMessage = fallbackMessage,
+                    )
                 }
             } else {
-                Result.failure(Exception("Clarity remote command failed (${resp.code()} / ${resp.headers()["X-Status-Code"]}): $responseString"))
+                serverFailure(
+                    actionTitle = actionTitle,
+                    httpCode = resp.code(),
+                    rawBody = responseString,
+                    statusHeader = finalStatusHeader,
+                    fallbackMessage = fallbackMessage,
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception sending Clarity remote command", e)
@@ -177,8 +239,24 @@ class HondaLinkTelematicsHandler @Inject constructor(
         messageId: String = UUID.randomUUID().toString(),
     ): Result<Map<String, String>> {
         authService.ensureAuthForVehicle(vehicle).onFailure { return Result.failure(it) }
-        val accessToken = sessionManager.accessToken ?: return Result.failure(Exception("No access token"))
-        val hidasIdent = sessionManager.hidasIdent ?: return Result.failure(Exception("No HIDAS ident"))
+        val accessToken = sessionManager.accessToken ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Session Expired",
+                    message = "Your HondaLink access token is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
+        val hidasIdent = sessionManager.hidasIdent ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Session Expired",
+                    message = "Your HondaLink account identifier is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
         val effectiveSiteId = siteIdOverride ?: sessionManager.clientRegKey ?: "18d216af12884813987e6b7f75a005a1"
         val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).format(Date())
 
@@ -222,7 +300,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                     if (resp.code() == 400 && attempt < 2) {
                         delay(1.seconds)
                     } else {
-                        return Result.failure(Exception("Failed to get CIG token: $errorBody"))
+                        return serverFailure(
+                            actionTitle = "Connection Authentication Failed",
+                            httpCode = resp.code(),
+                            rawBody = errorBody ?: body?.status,
+                            fallbackMessage = "Could not authenticate with HondaLink telemetry servers.",
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -231,7 +314,14 @@ class HondaLinkTelematicsHandler @Inject constructor(
             }
             attempt++
         }
-        return Result.failure(Exception("Failed to get HondaLink CIG token after 3 attempts"))
+        return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Connection Authentication Failed",
+                    message = "Could not authenticate with HondaLink telemetry servers after multiple attempts. Please try again.",
+                ),
+            ),
+        )
     }
 
     override suspend fun getDashboardData(vehicle: Vehicle): Result<DashboardData> {
@@ -441,7 +531,8 @@ class HondaLinkTelematicsHandler @Inject constructor(
             val headers = getHondaLinkHeaders(vehicle).getOrElse {
                 return Result.failure(it)
             }
-            var lastError = ""
+            var lastHttpCode: Int? = null
+            var lastErrorBody: String? = null
 
             // Step 1: Fetch latest dashboard state via POST /REST/NGT/CIG/dbd/latest/{vin} with evInfoRequest
             val latestResp = wscApi.getDashboardLatest(
@@ -464,9 +555,10 @@ class HondaLinkTelematicsHandler @Inject constructor(
                     )
                 }
             } else {
-                val err = latestResp.errorBody()?.string() ?: ""
+                val err = latestResp.errorBody()?.string()
                 Log.w(tag, "HondaLink POST dbd/latest status ${latestResp.code()}: $err")
-                lastError = "(${latestResp.code()}): $err"
+                lastHttpCode = latestResp.code()
+                lastErrorBody = err
             }
 
             // Step 2: Fallback to triggering async dashboard refresh if dbd/latest did not return a responseBody
@@ -504,13 +596,19 @@ class HondaLinkTelematicsHandler @Inject constructor(
                         ),
                     )
                 } else {
-                    val errorBody = resp.errorBody()?.string() ?: body?.status ?: "Unknown Error"
+                    val errorBody = resp.errorBody()?.string() ?: body?.status
                     Log.w(tag, "HondaLink dbd/async with filters=$filterSet returned ${resp.code()}: $errorBody")
-                    lastError = "(${resp.code()}): $errorBody"
+                    lastHttpCode = resp.code()
+                    lastErrorBody = errorBody
                 }
             }
 
-            Result.failure(Exception("Dashboard Request Failed $lastError"))
+            serverFailure(
+                actionTitle = "Refresh Failed",
+                httpCode = lastHttpCode,
+                rawBody = lastErrorBody,
+                fallbackMessage = "Could not refresh your vehicle status from Honda's servers. Please try again.",
+            )
         } catch (e: Exception) {
             Log.e(tag, "Exception in HondaLink requestDashboard", e)
             Result.failure(e)
@@ -561,7 +659,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
             Log.d(tag, "Starting HondaLink climate for VIN: $vin")
             if (isClarityPhev(vehicle)) {
                 val requestData = """{"VIN":"$vin","rmt_request":{"req_type":"start_acon","set_start_acon":{"acon_type":"force"}}}"""
-                val res = sendClarityRemoteCommand(vehicle, requestData)
+                val res = sendClarityRemoteCommand(
+                    vehicle = vehicle,
+                    requestDataJson = requestData,
+                    actionTitle = "Start Climate Failed",
+                    fallbackMessage = "Honda's servers could not start climate control. Please try again.",
+                )
                 if (res.isSuccess) {
                     sessionManager.cachedClimateStatus = "ON"
                 }
@@ -582,7 +685,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Start climate failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Start Climate Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to start climate control. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -595,7 +703,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
             Log.d(tag, "Stopping HondaLink climate for VIN: $vin")
             if (isClarityPhev(vehicle)) {
                 val requestData = """{"VIN":"$vin","rmt_request":{"req_type":"stop_acon"}}"""
-                val res = sendClarityRemoteCommand(vehicle, requestData)
+                val res = sendClarityRemoteCommand(
+                    vehicle = vehicle,
+                    requestDataJson = requestData,
+                    actionTitle = "Stop Climate Failed",
+                    fallbackMessage = "Honda's servers could not stop climate control. Please try again.",
+                )
                 if (res.isSuccess) {
                     sessionManager.cachedClimateStatus = "OFF"
                 }
@@ -616,7 +729,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Stop climate failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Stop Climate Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to stop climate control. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -629,13 +747,26 @@ class HondaLinkTelematicsHandler @Inject constructor(
             Log.d(tag, "Starting HondaLink charge for VIN: $vin")
             if (isClarityPhev(vehicle)) {
                 val requestData = """{"VIN":"$vin","rmt_request":{"req_type":"start_charge"}}"""
-                val res = sendClarityRemoteCommand(vehicle, requestData)
+                val res = sendClarityRemoteCommand(
+                    vehicle = vehicle,
+                    requestDataJson = requestData,
+                    actionTitle = "Start Charging Failed",
+                    fallbackMessage = "Honda's servers could not start charging. Make sure your vehicle is plugged in and try again.",
+                )
                 if (res.isSuccess) {
                     sessionManager.cachedChargeStatus = "Charging"
                 }
                 return res
             }
-            Result.failure(Exception("Start charging not supported on this vehicle"))
+            Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Not Supported",
+                        message = "Remote start charging is not supported on this vehicle.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -647,13 +778,26 @@ class HondaLinkTelematicsHandler @Inject constructor(
             Log.d(tag, "Stopping HondaLink charge for VIN: $vin")
             if (isClarityPhev(vehicle)) {
                 val requestData = """{"VIN":"$vin","rmt_request":{"req_type":"stop_charge"}}"""
-                val res = sendClarityRemoteCommand(vehicle, requestData)
+                val res = sendClarityRemoteCommand(
+                    vehicle = vehicle,
+                    requestDataJson = requestData,
+                    actionTitle = "Stop Charging Failed",
+                    fallbackMessage = "Honda's servers could not stop charging. Please try again.",
+                )
                 if (res.isSuccess) {
                     sessionManager.cachedChargeStatus = if (sessionManager.cachedIsPluggedIn) "Plugged In" else "Unplugged"
                 }
                 return res
             }
-            Result.failure(Exception("Stop charging not supported on this vehicle"))
+            Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Not Supported",
+                        message = "Remote stop charging is not supported on this vehicle.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -661,7 +805,15 @@ class HondaLinkTelematicsHandler @Inject constructor(
 
     override suspend fun setTargetChargeLevel(vehicle: Vehicle, level: Int): Result<String?> {
         if (isClarityPhev(vehicle)) {
-            return Result.failure(Exception("Not supported on Clarity PHEV"))
+            return Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Not Supported",
+                        message = "Setting a charge target limit is not supported on the Clarity PHEV.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         }
         val vin = vehicle.vin
         return try {
@@ -674,7 +826,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody?.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Set charge target failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Update Charge Limit Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to update your target charge level. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -683,7 +840,15 @@ class HondaLinkTelematicsHandler @Inject constructor(
 
     override suspend fun requestLightHorn(vehicle: Vehicle, pin: String, action: String): Result<String?> {
         if (isClarityPhev(vehicle)) {
-            return Result.failure(Exception("Not supported on Clarity PHEV"))
+            return Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Not Supported",
+                        message = "Remote lights and horn are not supported on the Clarity PHEV.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         }
         val vin = vehicle.vin
         return try {
@@ -696,7 +861,13 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody?.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Light/Horn failed: $errorBody"))
+                val actionLabel = if (action == "lgt") "Flash Lights" else "Sound Horn"
+                serverFailure(
+                    actionTitle = "$actionLabel Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to send the ${actionLabel.lowercase()} command. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -705,7 +876,15 @@ class HondaLinkTelematicsHandler @Inject constructor(
 
     override suspend fun requestStopLightHorn(vehicle: Vehicle, pin: String): Result<String?> {
         if (isClarityPhev(vehicle)) {
-            return Result.failure(Exception("Not supported on Clarity PHEV"))
+            return Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Not Supported",
+                        message = "Remote lights and horn are not supported on the Clarity PHEV.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         }
         val vin = vehicle.vin
         return try {
@@ -718,7 +897,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody?.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Stop Light/Horn failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Stop Lights & Horn Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to stop lights and horn. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -727,7 +911,15 @@ class HondaLinkTelematicsHandler @Inject constructor(
 
     override suspend fun requestDoorLock(vehicle: Vehicle, pin: String, action: String): Result<String?> {
         if (isClarityPhev(vehicle)) {
-            return Result.failure(Exception("Not supported on Clarity PHEV"))
+            return Result.failure(
+                ServerApiException(
+                    AppError(
+                        title = "Not Supported",
+                        message = "Remote door lock and unlock are not supported on the Clarity PHEV.",
+                        isRetryable = false,
+                    ),
+                ),
+            )
         }
         val vin = vehicle.vin
         return try {
@@ -740,7 +932,13 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody?.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Door lock failed: $errorBody"))
+                val actionLabel = if (action == "alk") "Lock Doors" else "Unlock Doors"
+                serverFailure(
+                    actionTitle = "$actionLabel Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to ${actionLabel.lowercase()}. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -767,7 +965,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Failed to get climate status: $errorBody"))
+                serverFailure(
+                    actionTitle = "Climate Status Unavailable",
+                    httpCode = resp.code(),
+                    rawBody = errorBody,
+                    fallbackMessage = "Could not retrieve the current climate status from Honda's servers.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -798,7 +1001,12 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 Result.success(body.responseBody?.cigServiceRequestId)
             } else {
                 val errorBody = resp.errorBody()?.string()
-                Result.failure(Exception("Vehicle location failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Vehicle Location Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to locate your vehicle right now. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Result.failure(e)

@@ -38,6 +38,7 @@ import com.spencehouse.logue.service.schedule.ClimateDaySchedule
 import com.spencehouse.logue.service.schedule.ClimateTimeSlot
 import com.spencehouse.logue.service.schedule.getDayName
 import com.spencehouse.logue.service.schedule.getShortDayName
+import com.spencehouse.logue.ui.components.ProminentErrorCard
 import com.spencehouse.logue.ui.model.SchedulePreset
 import com.spencehouse.logue.ui.model.ScheduledClimateViewModel
 import java.util.Calendar
@@ -152,6 +153,17 @@ fun ScheduledClimateScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
             contentPadding = PaddingValues(vertical = 16.dp),
         ) {
+            // Prominent Error Card
+            uiState.error?.let { appError ->
+                item {
+                    ProminentErrorCard(
+                        error = appError,
+                        onRetry = if (appError.isRetryable) ({ viewModel.saveSchedule() }) else null,
+                        onDismiss = { viewModel.dismissError() },
+                    )
+                }
+            }
+
             // Alarm Permission Banner (if Android 12+ and not granted)
             if (!canScheduleExact) {
                 item {

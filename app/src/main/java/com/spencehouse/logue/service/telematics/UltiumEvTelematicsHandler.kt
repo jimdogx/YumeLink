@@ -1,9 +1,12 @@
 package com.spencehouse.logue.service.telematics
 
 import android.util.Log
+import com.spencehouse.logue.service.AppError
 import com.spencehouse.logue.service.AuthService
 import com.spencehouse.logue.service.Config
 import com.spencehouse.logue.service.DashboardData
+import com.spencehouse.logue.service.ServerApiException
+import com.spencehouse.logue.service.ServerErrorParser
 import com.spencehouse.logue.service.SessionManager
 import com.spencehouse.logue.service.mqtt.AwsMqttClient
 import com.spencehouse.logue.service.remote.HondaWscApi
@@ -79,20 +82,6 @@ private data class EvStatus(
     val isPluggedIn: String? = null,
 )
 
-@Serializable
-private data class ErrorResponse(
-    val status: String,
-    val responseBody: ErrorResponseBody,
-)
-
-@Serializable
-private data class ErrorResponseBody(
-    @SerialName("cigServiceRequestId")
-    val cigServiceRequestId: String?,
-    val errorCode: String,
-    val errorMessage: String,
-)
-
 /**
  * Telematics handler for GM OnStar Ultium EVs (Acura ZDX, Honda Prologue).
  * Preserves the exact original endpoints, headers, and payloads for Ultium vehicles.
@@ -107,6 +96,22 @@ class UltiumEvTelematicsHandler @Inject constructor(
 
     private val tolerantJson = Json { ignoreUnknownKeys = true }
 
+    private fun serverFailure(
+        actionTitle: String,
+        httpCode: Int? = null,
+        rawBody: String? = null,
+        fallbackMessage: String,
+    ): Result<Nothing> = Result.failure(
+        ServerApiException(
+            ServerErrorParser.fromHttpError(
+                actionTitle = actionTitle,
+                httpCode = httpCode,
+                rawBody = rawBody,
+                fallbackMessage = fallbackMessage,
+            ),
+        ),
+    )
+
     private suspend fun getHeaders(
         vehicle: Vehicle,
         siteId: String,
@@ -114,8 +119,24 @@ class UltiumEvTelematicsHandler @Inject constructor(
         messageId: String = UUID.randomUUID().toString().uppercase(),
     ): Result<Map<String, String>> {
         authService.ensureAuthForVehicle(vehicle).onFailure { return Result.failure(it) }
-        val accessToken = sessionManager.accessToken ?: return Result.failure(Exception("No access token"))
-        val hidasIdent = sessionManager.hidasIdent ?: return Result.failure(Exception("No HIDAS ident"))
+        val accessToken = sessionManager.accessToken ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Session Expired",
+                    message = "Your HondaLink access token is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
+        val hidasIdent = sessionManager.hidasIdent ?: return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Session Expired",
+                    message = "Your HondaLink account identifier is missing. Please sign out and sign back in.",
+                    isRetryable = false,
+                ),
+            ),
+        )
 
         return Result.success(
             Config.COMMON_HEADERS.toMutableMap().apply {
@@ -243,7 +264,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
                         Log.d(tag, "Retrying after 1 second")
                         delay(1.seconds)
                     } else {
-                        return Result.failure(Exception("Failed to get CIG token: $errorBody"))
+                        return serverFailure(
+                            actionTitle = "Connection Authentication Failed",
+                            httpCode = resp.code(),
+                            rawBody = errorBody ?: body?.status,
+                            fallbackMessage = "Could not authenticate with Honda's vehicle telemetry servers.",
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -252,7 +278,14 @@ class UltiumEvTelematicsHandler @Inject constructor(
             }
             attempt++
         }
-        return Result.failure(Exception("Failed to get CIG token after 3 attempts"))
+        return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Connection Authentication Failed",
+                    message = "Could not authenticate with Honda's telemetry servers after multiple attempts. Please try again.",
+                ),
+            ),
+        )
     }
 
     override suspend fun requestDashboard(vehicle: Vehicle): Result<DashboardRefreshResult> {
@@ -274,15 +307,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed Dashboard request. Code: ${resp.code()}, Error: $errorBody")
-                if (errorBody != null) {
-                    try {
-                        val error = json.decodeFromString<ErrorResponse>(errorBody)
-                        return Result.failure(Exception(error.responseBody.errorMessage))
-                    } catch (e: Exception) {
-                        Log.w(tag, "Could not parse error body", e)
-                    }
-                }
-                Result.failure(Exception("Dashboard request failed"))
+                serverFailure(
+                    actionTitle = "Refresh Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Could not refresh your vehicle status right now. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during requestDashboard", e)
@@ -312,7 +342,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed to start climate. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Start climate failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Start Climate Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to start climate control. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during startClimate", e)
@@ -342,7 +377,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed to stop climate. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Stop climate failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Stop Climate Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to stop climate control. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during stopClimate", e)
@@ -351,11 +391,27 @@ class UltiumEvTelematicsHandler @Inject constructor(
     }
 
     override suspend fun startCharging(vehicle: Vehicle, pin: String): Result<String> {
-        return Result.failure(Exception("Start charging is not supported on this vehicle"))
+        return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Not Supported",
+                    message = "Remote start charging is not supported on this vehicle.",
+                    isRetryable = false,
+                ),
+            ),
+        )
     }
 
     override suspend fun stopCharging(vehicle: Vehicle, pin: String): Result<String> {
-        return Result.failure(Exception("Stop charging is not supported on this vehicle"))
+        return Result.failure(
+            ServerApiException(
+                AppError(
+                    title = "Not Supported",
+                    message = "Remote stop charging is not supported on this vehicle.",
+                    isRetryable = false,
+                ),
+            ),
+        )
     }
 
     override suspend fun setTargetChargeLevel(vehicle: Vehicle, level: Int): Result<String?> {
@@ -374,7 +430,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed to set charge target. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Set charge target failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Update Charge Limit Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to update your target charge level. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during setTargetChargeLevel", e)
@@ -398,7 +459,13 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed Light/Horn request. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Light/Horn failed: $errorBody"))
+                val actionLabel = if (action == "lgt") "Flash Lights" else "Sound Horn"
+                serverFailure(
+                    actionTitle = "$actionLabel Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to send the ${actionLabel.lowercase()} command. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during requestLightHorn", e)
@@ -422,7 +489,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed Stop Light/Horn request. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Stop Light/Horn failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Stop Lights & Horn Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to stop lights and horn. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during requestStopLightHorn", e)
@@ -446,7 +518,13 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed Door lock request. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Door lock failed: $errorBody"))
+                val actionLabel = if (action == "alk") "Lock Doors" else "Unlock Doors"
+                serverFailure(
+                    actionTitle = "$actionLabel Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to ${actionLabel.lowercase()}. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during requestDoorLock", e)
@@ -499,7 +577,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed to get climate status. Code: ${resp.code()}, Error: $errorBody")
-                Result.failure(Exception("Failed to get climate status: $errorBody"))
+                serverFailure(
+                    actionTitle = "Climate Status Unavailable",
+                    httpCode = resp.code(),
+                    rawBody = errorBody,
+                    fallbackMessage = "Could not retrieve the current climate status from Honda's servers.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during getClimateStatus", e)
@@ -523,17 +606,12 @@ class UltiumEvTelematicsHandler @Inject constructor(
             } else {
                 val errorBody = resp.errorBody()?.string()
                 Log.e(tag, "Failed vehicle location request. Code: ${resp.code()}, Error: $errorBody")
-                if (errorBody != null) {
-                    try {
-                        val error = json.decodeFromString<ErrorResponse>(errorBody)
-                        if (error.responseBody.errorCode == "0001-01-2026") {
-                            return Result.failure(Exception(error.responseBody.errorMessage))
-                        }
-                    } catch (e: Exception) {
-                        Log.w(tag, "Could not parse error body", e)
-                    }
-                }
-                Result.failure(Exception("Vehicle location failed: $errorBody"))
+                serverFailure(
+                    actionTitle = "Vehicle Location Failed",
+                    httpCode = resp.code(),
+                    rawBody = errorBody ?: body?.status,
+                    fallbackMessage = "Unable to locate your vehicle right now. Please try again.",
+                )
             }
         } catch (e: Exception) {
             Log.e(tag, "Exception during requestVehicleLocation", e)

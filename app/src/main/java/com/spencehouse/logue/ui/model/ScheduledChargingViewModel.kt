@@ -4,7 +4,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import com.spencehouse.logue.service.AppError
 import com.spencehouse.logue.service.AuthService
+import com.spencehouse.logue.service.ServerErrorParser
 import com.spencehouse.logue.service.schedule.DaySchedule
 import com.spencehouse.logue.service.schedule.ScheduledChargeManager
 import com.spencehouse.logue.service.schedule.WeeklyChargeSchedule
@@ -37,6 +39,7 @@ data class ScheduledChargingUiState(
     val pickerHour: Int = 20,
     val pickerMinute: Int = 0,
     val saveSuccess: Boolean = false,
+    val error: AppError? = null,
 )
 
 @HiltViewModel
@@ -189,13 +192,37 @@ class ScheduledChargingViewModel @Inject constructor(
     }
 
     fun saveSchedule() {
-        if (uiState.vin.isEmpty()) return
-        scheduledChargeManager.saveSchedule(uiState.schedule)
-        val summary = scheduledChargeManager.getScheduleSummary(uiState.vin)
-        uiState = uiState.copy(
-            nextEventSummary = summary,
-            saveSuccess = true,
-        )
+        if (uiState.vin.isEmpty()) {
+            uiState = uiState.copy(
+                error = AppError(
+                    title = "Unable to Save Schedule",
+                    message = "No vehicle is currently selected. Please return to the dashboard and select a vehicle first.",
+                    isRetryable = false,
+                ),
+            )
+            return
+        }
+        try {
+            scheduledChargeManager.saveSchedule(uiState.schedule)
+            val summary = scheduledChargeManager.getScheduleSummary(uiState.vin)
+            uiState = uiState.copy(
+                nextEventSummary = summary,
+                saveSuccess = true,
+                error = null,
+            )
+        } catch (e: Exception) {
+            uiState = uiState.copy(
+                error = ServerErrorParser.fromThrowable(
+                    throwable = e,
+                    actionTitle = "Unable to Save Schedule",
+                    fallbackMessage = "Could not save your charging schedule. Please try again.",
+                ),
+            )
+        }
+    }
+
+    fun dismissError() {
+        uiState = uiState.copy(error = null)
     }
 
     fun resetSaveSuccess() {

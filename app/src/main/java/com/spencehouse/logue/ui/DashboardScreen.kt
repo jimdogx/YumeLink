@@ -2,6 +2,11 @@ package com.spencehouse.logue.ui
 
 import android.annotation.SuppressLint
 import android.util.Log
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +52,9 @@ import com.google.maps.android.compose.rememberCameraPositionState
 import com.spencehouse.logue.BuildConfig
 import com.spencehouse.logue.R
 import com.spencehouse.logue.di.ImageLoaderEntryPoint
+import com.spencehouse.logue.service.AppError
+import com.spencehouse.logue.ui.components.ProminentErrorCard
+import com.spencehouse.logue.ui.components.ProminentErrorDialog
 import com.spencehouse.logue.ui.model.DashboardViewModel
 import com.spencehouse.logue.ui.model.VehicleLocation
 import dagger.hilt.android.EntryPointAccessors
@@ -181,7 +189,7 @@ fun DashboardScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { viewModel.refreshData() }) {
+                        IconButton(onClick = { viewModel.refreshData(isUserInitiated = true) }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = MaterialTheme.colorScheme.onSurface)
                         }
                         IconButton(onClick = { showSettingsDialog = true }) {
@@ -195,11 +203,33 @@ fun DashboardScreen(
             }
         }
     ) { innerPadding ->
-        PullToRefreshBox(
-            isRefreshing = viewModel.isRefreshing,
-            onRefresh = { viewModel.refreshData() },
-            modifier = Modifier.padding(innerPadding)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
         ) {
+            AnimatedVisibility(
+                visible = uiState.bannerError != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                uiState.bannerError?.let { error ->
+                    ProminentErrorCard(
+                        error = error,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        onRetry = if (error.isRetryable) ({ viewModel.retryBannerError() }) else null,
+                        onDismiss = { viewModel.dismissBannerError() },
+                    )
+                }
+            }
+
+            PullToRefreshBox(
+                isRefreshing = viewModel.isRefreshing,
+                onRefresh = { viewModel.refreshData(isUserInitiated = true) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
             if (!uiState.isEv) {
                 Box(
                     modifier = Modifier
@@ -414,6 +444,16 @@ fun DashboardScreen(
                 }
             }
         }
+        }
+    }
+
+    // Prominent Error Dialog for user-initiated failures
+    uiState.dialogError?.let { error ->
+        ProminentErrorDialog(
+            error = error,
+            onDismiss = { viewModel.dismissDialogError() },
+            onRetry = if (uiState.hasDialogRetry) ({ viewModel.retryDialogError() }) else null,
+        )
     }
 
     // Dialogs
@@ -980,7 +1020,7 @@ fun ChargeControl(
 @Composable
 fun VehicleLocationCard(
     vehicleLocation: VehicleLocation?,
-    vehicleLocationError: String?,
+    vehicleLocationError: AppError?,
     onFindVehicle: () -> Unit
 ) {
     Card(
@@ -1017,12 +1057,9 @@ fun VehicleLocationCard(
                 }
             } else {
                 if (vehicleLocationError != null) {
-                    Text(
-                        text = vehicleLocationError,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(16.dp)
+                    ProminentErrorCard(
+                        error = vehicleLocationError,
+                        onRetry = onFindVehicle,
                     )
                 } else {
                     Button(
