@@ -1127,7 +1127,19 @@ class DashboardViewModel @Inject constructor(
                         } else {
                             syncClarityCooldownTicker()
                         }
-                        uiState = uiState.copy(isShowingCachedData = refreshResult.isCached)
+                        uiState = uiState.copy(
+                            isShowingCachedData = refreshResult.isCached,
+                            cooldownMessage = if (forceRefresh && refreshResult.isCached) {
+                                "Refresh request sent to your vehicle. Updated data will appear once the car responds."
+                            } else {
+                                uiState.cooldownMessage
+                            },
+                            cooldownMessageEventId = if (forceRefresh && refreshResult.isCached) {
+                                System.currentTimeMillis()
+                            } else {
+                                uiState.cooldownMessageEventId
+                            },
+                        )
                     }
                     refreshResult.directPayloadJson?.let { payloadJson ->
                         try {

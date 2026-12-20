@@ -46,16 +46,85 @@ import kotlin.time.Duration.Companion.seconds
  * with fallback across HondaLink Connect's dashboard and charge endpoints.
  */
 @Singleton
-class HondaLinkTelematicsHandler @Inject constructor(
+class HondaLinkTelematicsHandler internal constructor(
     private val wscApi: HondaWscApi,
     private val authService: AuthService,
     private val sessionManager: SessionManager,
+    private val clarityPollIntervalMs: Long,
+    private val clarityMaxPollAttempts: Int,
 ) : VehicleTelematicsHandler {
+
+    @Inject
+    constructor(
+        wscApi: HondaWscApi,
+        authService: AuthService,
+        sessionManager: SessionManager,
+    ) : this(
+        wscApi = wscApi,
+        authService = authService,
+        sessionManager = sessionManager,
+        clarityPollIntervalMs = CLARITY_STATUS_POLL_INTERVAL_MS,
+        clarityMaxPollAttempts = CLARITY_STATUS_MAX_POLL_ATTEMPTS,
+    )
 
     private val tag = "HondaLinkTelematicsHandler"
 
     companion object {
         private const val CLARITY_DEVICE_ID = "b7a5e8f0-1c2d-4e3f-9a8b-7c6d5e4f3a2b"
+        const val CLARITY_STATUS_UPDATE_REQUEST_DATA =
+            """{"rmt_request":{"req_type":"status_update","set_notice":{"delivery":"on"}}}"""
+        private const val CLARITY_STATUS_POLL_INTERVAL_MS = 5_000L
+        private const val CLARITY_STATUS_MAX_POLL_ATTEMPTS = 6
+    }
+
+    private data class ClarityPayloadFingerprint(
+        val timestamp: String?,
+        val updTime: String?,
+    ) {
+        val isPresent: Boolean
+            get() = !timestamp.isNullOrBlank() || !updTime.isNullOrBlank()
+    }
+
+    private val lastClarityFingerprintByVin = mutableMapOf<String, ClarityPayloadFingerprint>()
+
+    private fun logD(message: String) {
+        runCatching { Log.d(tag, message) }
+    }
+
+    private fun logI(message: String) {
+        runCatching { Log.i(tag, message) }
+    }
+
+    private fun logW(message: String, throwable: Throwable? = null) {
+        runCatching {
+            if (throwable != null) Log.w(tag, message, throwable) else Log.w(tag, message)
+        }
+    }
+
+    private fun logE(message: String, throwable: Throwable? = null) {
+        runCatching {
+            if (throwable != null) Log.e(tag, message, throwable) else Log.e(tag, message)
+        }
+    }
+
+    private fun extractClarityFingerprint(jsonObject: JsonObject): ClarityPayloadFingerprint {
+        val responseBody = jsonObject["responseBody"]?.jsonObject ?: jsonObject
+        val timestamp = responseBody["timestamp"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        val updTime = responseBody["evStatus"]?.jsonObject
+            ?.get("vehicleInfo")?.jsonObject
+            ?.get("updTime")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        return ClarityPayloadFingerprint(timestamp = timestamp, updTime = updTime)
+    }
+
+    private fun hasClarityDataUpdated(
+        baseline: ClarityPayloadFingerprint?,
+        current: ClarityPayloadFingerprint,
+    ): Boolean {
+        if (!current.isPresent) return false
+        if (baseline == null || !baseline.isPresent) return true
+        val timestampAdvanced = current.timestamp != null && current.timestamp != baseline.timestamp
+        val updTimeAdvanced = current.updTime != null && current.updTime != baseline.updTime
+        return timestampAdvanced || updTimeAdvanced
     }
 
     private fun isClarityPhev(vehicle: Vehicle): Boolean = vehicle.isClarityPhev
@@ -134,10 +203,10 @@ class HondaLinkTelematicsHandler @Inject constructor(
             claritySessionCookies = cookieHeader
             // Cache cookies for 12 hours (valid for 24h on server)
             clarityCookiesExpiryTime = now + (12 * 60 * 60 * 1000L)
-            Log.d(tag, "Successfully obtained Clarity session cookies")
+            logD("Successfully obtained Clarity session cookies")
             Result.success(cookieHeader)
         } catch (e: Exception) {
-            Log.e(tag, "Failed to get Clarity VinServiceAuth cookies", e)
+            logE("Failed to get Clarity VinServiceAuth cookies", e)
             Result.failure(e)
         }
     }
@@ -182,7 +251,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
             // If session expired or rejected (e.g., X-Status-Code: 803 or 401), re-authenticate cookies once
             val statusCodeHeader = resp.headers()["X-Status-Code"]
             if (statusCodeHeader == "803" || resp.code() == 401) {
-                Log.w(tag, "Clarity remote command received X-Status-Code $statusCodeHeader (${resp.code()}), re-authenticating cookies...")
+                logW("Clarity remote command received X-Status-Code $statusCodeHeader (${resp.code()}), re-authenticating cookies...")
                 claritySessionCookies = null
                 cookies = ensureClaritySessionCookies().getOrElse { return Result.failure(it) }
                 headers = getClarityGtcHeaders(vehicle, cookies).getOrElse { return Result.failure(it) }
@@ -193,7 +262,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
             val errorBody = resp.errorBody()?.string()
             val responseString = rawBody ?: errorBody ?: ""
             val finalStatusHeader = resp.headers()["X-Status-Code"]
-            Log.d(tag, "Clarity RegisterRemoteList response: HTTP ${resp.code()}, X-Status-Code=$finalStatusHeader, body=$responseString")
+            logD("Clarity RegisterRemoteList response: HTTP ${resp.code()}, X-Status-Code=$finalStatusHeader, body=$responseString")
 
             if (resp.isSuccessful && responseString.isNotEmpty()) {
                 val json = try {
@@ -205,7 +274,18 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 val responseStatus = rmtData?.get("response")?.jsonPrimitive?.content
                 val resultStatus = rmtData?.get("result_status")?.jsonPrimitive?.content
 
-                if (responseStatus == "OK" || (resultStatus != null && resultStatus != "Failure")) {
+                val isAccepted = when {
+                    responseStatus != null ->
+                        responseStatus.equals("OK", ignoreCase = true) &&
+                            resultStatus != "200" &&
+                            !resultStatus.equals("Failure", ignoreCase = true)
+                    else ->
+                        resultStatus != null &&
+                            resultStatus != "200" &&
+                            !resultStatus.equals("Failure", ignoreCase = true)
+                }
+
+                if (isAccepted) {
                     Result.success(resultStatus ?: "CLARITY_REMOTE_OK")
                 } else {
                     serverFailure(
@@ -226,7 +306,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 )
             }
         } catch (e: Exception) {
-            Log.e(tag, "Exception sending Clarity remote command", e)
+            logE("Exception sending Clarity remote command", e)
             Result.failure(e)
         }
     }
@@ -514,63 +594,171 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 null
             }
         } catch (e: Exception) {
-            Log.w(tag, "Failed to parse HondaLink dashboard metrics", e)
+            logW("Failed to parse HondaLink dashboard metrics", e)
             null
         }
+    }
+
+    private suspend fun requestClarityLiveRefresh(vehicle: Vehicle): Result<DashboardRefreshResult> {
+        val vin = vehicle.vin
+        var baseline = lastClarityFingerprintByVin[vin]
+        var latestPayloadObj: JsonObject? = null
+        var latestPayloadStr: String? = null
+
+        // If we don't have a baseline timestamp in memory yet, fetch dbd/latest once so we can
+        // reliably detect when the car finishes uploading fresh data after status_update.
+        if (baseline == null) {
+            val preHeaders = getHondaLinkHeaders(vehicle).getOrElse { return Result.failure(it) }
+            val preResp = wscApi.getDashboardLatest(
+                vin = vin,
+                headers = preHeaders,
+                request = DashboardLatestRequest.forClarityPhev(),
+            )
+            if (preResp.isSuccessful && preResp.body() != null) {
+                val obj = preResp.body()!!
+                val str = obj.toString()
+                if (str.contains("responseBody")) {
+                    latestPayloadObj = obj
+                    latestPayloadStr = str
+                    baseline = extractClarityFingerprint(obj)
+                    if (baseline.isPresent) {
+                        lastClarityFingerprintByVin[vin] = baseline
+                    }
+                }
+            }
+        }
+
+        // Clarity PHEV (2ZSPHEV / GTC) is NOT authorized for /REST/NGT/CIG/dbd/async (returns HTTP 400 / 0001-01-1100).
+        // Official HondaLink wakes the vehicle via GTC RegisterRemoteList req_type="status_update",
+        // then polls /REST/NGT/CIG/dbd/latest/{vin} until updated telemetry arrives.
+        logI("Triggering Clarity GTC status_update live refresh for VIN: $vin (baseline=$baseline)")
+        sendClarityRemoteCommand(
+            vehicle = vehicle,
+            requestDataJson = CLARITY_STATUS_UPDATE_REQUEST_DATA,
+            actionTitle = "Refresh Failed",
+            fallbackMessage = "Could not request a live update from your vehicle. Please try again.",
+        ).onFailure { return Result.failure(it) }
+
+        for (attempt in 1..clarityMaxPollAttempts) {
+            if (clarityPollIntervalMs > 0L) {
+                delay(clarityPollIntervalMs)
+            }
+            try {
+                val pollHeaders = getHondaLinkHeaders(vehicle).getOrElse { return Result.failure(it) }
+                val pollResp = wscApi.getDashboardLatest(
+                    vin = vin,
+                    headers = pollHeaders,
+                    request = DashboardLatestRequest.forClarityPhev(),
+                )
+                if (pollResp.isSuccessful && pollResp.body() != null) {
+                    val bodyObj = pollResp.body()!!
+                    val bodyStr = bodyObj.toString()
+                    if (bodyStr.contains("responseBody")) {
+                        latestPayloadObj = bodyObj
+                        latestPayloadStr = bodyStr
+                        val current = extractClarityFingerprint(bodyObj)
+                        logD("Clarity status_update poll $attempt/$clarityMaxPollAttempts for $vin: current=$current, baseline=$baseline")
+                        if (hasClarityDataUpdated(baseline, current)) {
+                            lastClarityFingerprintByVin[vin] = current
+                            parseDashboardMetrics(bodyObj)
+                            logI("Received fresh Clarity telemetry after status_update on poll $attempt for VIN: $vin")
+                            return Result.success(
+                                DashboardRefreshResult(
+                                    requestId = "CLARITY_STATUS_UPDATE",
+                                    directPayloadJson = bodyStr,
+                                    isCached = false,
+                                ),
+                            )
+                        }
+                    }
+                } else {
+                    logW("Clarity status_update poll $attempt returned HTTP ${pollResp.code()}: ${pollResp.errorBody()?.string()}")
+                }
+            } catch (e: Exception) {
+                logW("Clarity status_update poll $attempt failed", e)
+            }
+        }
+
+        // The wake-up request succeeded, but the vehicle hasn't finished uploading within the poll window.
+        // Return the latest server payload honestly marked as cached so the UI doesn't fake "Live Data".
+        logI("Clarity status_update accepted for $vin, awaiting vehicle upload after $clarityMaxPollAttempts polls")
+        latestPayloadObj?.let { parseDashboardMetrics(it) }
+        return Result.success(
+            DashboardRefreshResult(
+                requestId = "CLARITY_STATUS_UPDATE_PENDING",
+                directPayloadJson = latestPayloadStr,
+                isCached = true,
+            ),
+        )
     }
 
     override suspend fun requestDashboard(vehicle: Vehicle, forceRefresh: Boolean): Result<DashboardRefreshResult> {
         val vin = vehicle.vin
         return try {
+            if (isClarityPhev(vehicle) && forceRefresh) {
+                return requestClarityLiveRefresh(vehicle)
+            }
+
             val headers = getHondaLinkHeaders(vehicle).getOrElse {
                 return Result.failure(it)
             }
             var lastHttpCode: Int? = null
             var lastErrorBody: String? = null
 
-            val bypassLatestCache = forceRefresh && isClarityPhev(vehicle)
-
-            // Step 1: Unless bypassing cache for a Clarity live refresh, fetch cached state via dbd/latest
-            if (!bypassLatestCache) {
-                val latestResp = wscApi.getDashboardLatest(
-                    vin = vin,
-                    headers = headers,
-                    request = DashboardLatestRequest.forClarityPhev(),
-                )
-                if (latestResp.isSuccessful && latestResp.body() != null) {
-                    val bodyObj = latestResp.body()!!
-                    parseDashboardMetrics(bodyObj)
-                    val bodyStr = bodyObj.toString()
-                    Log.d(tag, "HondaLink POST dbd/latest response: $bodyStr")
-                    if (bodyStr.contains("responseBody")) {
-                        Log.i(tag, "Successfully fetched cached HondaLink dashboard payload via dbd/latest for VIN: $vin")
-                        return Result.success(
-                            DashboardRefreshResult(
-                                requestId = "LATEST_CACHED",
-                                directPayloadJson = bodyStr,
-                                isCached = true,
-                            ),
-                        )
+            // Step 1: Fetch cached dashboard state via dbd/latest
+            val latestResp = wscApi.getDashboardLatest(
+                vin = vin,
+                headers = headers,
+                request = DashboardLatestRequest.forClarityPhev(),
+            )
+            if (latestResp.isSuccessful && latestResp.body() != null) {
+                val bodyObj = latestResp.body()!!
+                parseDashboardMetrics(bodyObj)
+                val bodyStr = bodyObj.toString()
+                logD("HondaLink POST dbd/latest response: $bodyStr")
+                if (bodyStr.contains("responseBody")) {
+                    if (isClarityPhev(vehicle)) {
+                        val fp = extractClarityFingerprint(bodyObj)
+                        if (fp.isPresent) {
+                            lastClarityFingerprintByVin[vin] = fp
+                        }
                     }
-                } else {
-                    val err = latestResp.errorBody()?.string()
-                    Log.w(tag, "HondaLink POST dbd/latest status ${latestResp.code()}: $err")
-                    lastHttpCode = latestResp.code()
-                    lastErrorBody = err
+                    logI("Successfully fetched cached HondaLink dashboard payload via dbd/latest for VIN: $vin")
+                    return Result.success(
+                        DashboardRefreshResult(
+                            requestId = "LATEST_CACHED",
+                            directPayloadJson = bodyStr,
+                            isCached = true,
+                        ),
+                    )
                 }
             } else {
-                Log.i(tag, "Bypassing dbd/latest cache for Clarity live refresh (VIN: $vin)")
+                val err = latestResp.errorBody()?.string()
+                logW("HondaLink POST dbd/latest status ${latestResp.code()}: $err")
+                lastHttpCode = latestResp.code()
+                lastErrorBody = err
             }
 
-            // Step 2: Trigger live async dashboard refresh via dbd/async
+            // Clarity PHEV (2ZSPHEV) is not authorized for CIG dbd/async (HTTP 400 / 0001-01-1100);
+            // never fall through to dbd/async for Clarity.
+            if (isClarityPhev(vehicle)) {
+                return serverFailure(
+                    actionTitle = "Refresh Failed",
+                    httpCode = lastHttpCode,
+                    rawBody = lastErrorBody,
+                    fallbackMessage = "Could not refresh your vehicle status from Honda's servers. Please try again.",
+                )
+            }
+
+            // Step 2: Trigger live async dashboard refresh via dbd/async (non-Clarity HondaLink Connect vehicles)
             for (filterSet in Config.HONDALINK_DASHBOARD_FILTER_SETS) {
                 val asyncHeaders = getHondaLinkHeaders(vehicle).getOrElse { headers }
-                Log.d(tag, "Triggering HondaLink Dashboard Async for VIN: $vin with filters: $filterSet")
+                logD("Triggering HondaLink Dashboard Async for VIN: $vin with filters: $filterSet")
                 val resp = wscApi.requestDashboard(asyncHeaders, DashboardRequest(vin, filterSet))
                 val body = resp.body()
                 if (resp.isSuccessful && (body?.status.equals("success", ignoreCase = true) || body?.status.equals("IN_PROGRESS", ignoreCase = true))) {
                     val reqId = body?.responseBody?.cigServiceRequestId ?: "OK"
-                    Log.i(tag, "HondaLink Dashboard request accepted. RequestID: $reqId (filters=$filterSet)")
+                    logI("HondaLink Dashboard request accepted. RequestID: $reqId (filters=$filterSet)")
 
                     val polledJson = if (reqId != "OK") pollCigResult("dbd", reqId, asyncHeaders) else null
                     val latestAfterAsync: String? = if (polledJson == null) {
@@ -599,7 +787,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
                     )
                 } else {
                     val errorBody = resp.errorBody()?.string() ?: body?.status
-                    Log.w(tag, "HondaLink dbd/async with filters=$filterSet returned ${resp.code()}: $errorBody")
+                    logW("HondaLink dbd/async with filters=$filterSet returned ${resp.code()}: $errorBody")
                     lastHttpCode = resp.code()
                     lastErrorBody = errorBody
                 }
@@ -612,7 +800,7 @@ class HondaLinkTelematicsHandler @Inject constructor(
                 fallbackMessage = "Could not refresh your vehicle status from Honda's servers. Please try again.",
             )
         } catch (e: Exception) {
-            Log.e(tag, "Exception in HondaLink requestDashboard", e)
+            logE("Exception in HondaLink requestDashboard", e)
             Result.failure(e)
         }
     }

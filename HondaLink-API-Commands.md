@@ -180,7 +180,7 @@ Path Param: IdleCabinTemperature (/IdleCabinTemperature/async/)
 
 ### Clarity PHEV / GTC Legacy API (`https://www.jp.hondalink.com`)
 
-Used by Honda Clarity PHEV (`TelematicsPlatform = 2ZSPHEV`) for remote commands and vehicle data:
+Used by Honda Clarity PHEV (`TelematicsPlatform = 2ZSPHEV`) for remote commands and vehicle data. Note that Clarity PHEV is **not** authorized for `POST /REST/NGT/CIG/dbd/async` (returns HTTP 400 `0001-01-1100: Unauthorized`); live refreshes must trigger `status_update` via `RegisterRemoteList` and then poll `POST /REST/NGT/CIG/dbd/latest/{VIN}` until the vehicle uploads fresh telemetry.
 
 | Action | Method | Full Path | Form Fields |
 |---|---|---|---|
@@ -190,6 +190,13 @@ Used by Honda Clarity PHEV (`TelematicsPlatform = 2ZSPHEV`) for remote commands 
 | AC Timer Setting Update | POST | `/api/GW/VinService/AconTimerSettingUpdate` | - |
 | Server Notifications | POST | `/api/GW/VinService/GetServerNotification`, `RegisterServerNotification`, `DeleteServerNotification` | - |
 | Message Delivery Settings | GET / POST | `/api/GW/VinService/MessageDeliverySettingRequest`, `MessageDeliverySettingUpdate` | - |
+
+Known `RegisterRemoteList` `requestdata` payloads (`rmt_request.req_type`):
+- Live status refresh / vehicle wake-up: `{"rmt_request":{"req_type":"status_update","set_notice":{"delivery":"on"}}}`
+- Start climate: `{"VIN":"<VIN>","rmt_request":{"req_type":"start_acon","set_start_acon":{"acon_type":"force"}}}`
+- Stop climate: `{"VIN":"<VIN>","rmt_request":{"req_type":"stop_acon"}}`
+- Start charging: `{"VIN":"<VIN>","rmt_request":{"req_type":"start_charge"}}`
+- Stop charging: `{"VIN":"<VIN>","rmt_request":{"req_type":"stop_charge"}}`
 
 ### Authentication & Token (HIDAS: `https://identity.services.honda.com`)
 
